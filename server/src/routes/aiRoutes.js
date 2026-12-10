@@ -23,4 +23,16 @@ router.get('/feedback/analytics', aiController.handleFeedbackAnalytics);
 // GET /api/ai/suggestions - Get starter suggestion chips for the welcome screen
 router.get('/suggestions', aiController.getInitialSuggestions);
 
+// GET /api/ai/memory - Retrieve student's personalized AI memory & recent conversation
+router.get('/memory', aiController.handleGetMemory);
+
+// PUT /api/ai/memory/preferences - Update or manage remembered student preferences
+router.put('/memory/preferences', aiController.handleUpdatePreferences);
+
+// DELETE /api/ai/memory - Clear conversational memory or preferences
+router.delete('/memory', aiController.handleClearMemory);
+
+// POST /api/ai/cart/action - Direct interactive cart update from in-chat cards
+router.post('/cart/action', aiController.handleCartAction);
+
 module.exports = router;

@@ -7,6 +7,7 @@ const Order = require('../models/Order');
 const Canteen = require('../models/Canteen');
 const Item = require('../models/Item');
 const User = require('../models/User');
+const Review = require('../models/Review');
 const IdempotencyKey = require('../models/IdempotencyKey');
 const { broadcastOrderStatus, broadcastNewOrder, broadcastQueueUpdate } = require('../services/socketService');
 const { sendPushToUser } = require('../services/fcmService');
@@ -113,6 +114,22 @@ async function findOrderByIdOrToken(idParam, canteenId = null) {
     if (order) return order;
   }
 
+  // Check case-insensitive exact orderId
+  order = await Order.findOne({ orderId: { $regex: new RegExp('^' + cleanId + '$', 'i') } }).lean();
+  if (order) return order;
+
+  // Check if orderId ends with or contains cleanId (e.g. if cleanId is QB8623 or 8623, match ...8623)
+  const strippedClean = cleanId.replace(/^(QB|ORD-|#Q|#)/i, '').trim();
+  if (strippedClean.length >= 3) {
+    order = await Order.findOne({
+      $or: [
+        { orderId: { $regex: new RegExp(strippedClean + '$', 'i') } },
+        { orderId: { $regex: new RegExp(strippedClean, 'i') } },
+      ],
+    }).sort({ createdAt: -1 }).lean();
+    if (order) return order;
+  }
+
   const rawNum = cleanId.replace(/^[^0-9]+/g, '').trim();
   const tokenCandidates = [cleanId];
   if (rawNum) {
@@ -145,6 +162,64 @@ function formatTime12Hour(date) {
   hours = hours ? hours : 12;
   const minStr = minutes < 10 ? '0' + minutes : minutes;
   return `${hours}:${minStr} ${ampm}`;
+}
+
+/**
+ * Gracefully enrich order item snapshots with historical or current food images.
+ * Preserves original item names, prices, and quantities untouched.
+ */
+async function enrichOrderItemsWithImages(order) {
+  if (!order || !order.items || !Array.isArray(order.items) || order.items.length === 0) {
+    return order;
+  }
+  const missingImageItemIds = order.items
+    .filter(it => (!it.imageUrl || it.imageUrl.trim() === '') && it.itemId)
+    .map(it => it.itemId);
+
+  if (missingImageItemIds.length > 0) {
+    try {
+      const items = await Item.find({ id: { $in: missingImageItemIds } }).select('id imageUrl').lean();
+      const imgMap = new Map(items.map(i => [i.id, i.imageUrl]));
+      for (const it of order.items) {
+        if ((!it.imageUrl || it.imageUrl.trim() === '') && it.itemId && imgMap.has(it.itemId)) {
+          it.imageUrl = imgMap.get(it.itemId) || '';
+        }
+      }
+    } catch (e) {
+      console.warn('[Orders] Image enrich error:', e.message);
+    }
+  }
+  return order;
+}
+
+async function enrichMultipleOrdersWithImages(orders) {
+  if (!orders || !Array.isArray(orders) || orders.length === 0) return orders;
+  const missingIds = new Set();
+  for (const o of orders) {
+    if (o.items && Array.isArray(o.items)) {
+      for (const it of o.items) {
+        if ((!it.imageUrl || it.imageUrl.trim() === '') && it.itemId) missingIds.add(it.itemId);
+      }
+    }
+  }
+  if (missingIds.size > 0) {
+    try {
+      const items = await Item.find({ id: { $in: Array.from(missingIds) } }).select('id imageUrl').lean();
+      const imgMap = new Map(items.map(i => [i.id, i.imageUrl]));
+      for (const o of orders) {
+        if (o.items && Array.isArray(o.items)) {
+          for (const it of o.items) {
+            if ((!it.imageUrl || it.imageUrl.trim() === '') && it.itemId && imgMap.has(it.itemId)) {
+              it.imageUrl = imgMap.get(it.itemId) || '';
+            }
+          }
+        }
+      }
+    } catch (e) {
+      console.warn('[Orders] Multiple images enrich error:', e.message);
+    }
+  }
+  return orders;
 }
 
 /**
@@ -1000,7 +1075,8 @@ router.get('/student/:studentId', async (req, res) => {
     const orders = await Order.find(query)
       .sort({ createdAt: -1 })
       .lean();
-    res.json(orders);
+    const enrichedOrders = await enrichMultipleOrdersWithImages(orders);
+    res.json(enrichedOrders);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1024,7 +1100,8 @@ router.get('/', async (req, res) => {
       .sort({ createdAt: -1 })
       .limit(limit)
       .lean();
-    res.json(orders);
+    const enrichedOrders = await enrichMultipleOrdersWithImages(orders);
+    res.json(enrichedOrders);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1040,19 +1117,410 @@ router.get('/canteen/:canteenId', async (req, res) => {
     })
       .sort({ createdAt: -1 })
       .lean();
-    res.json(orders);
+    const enrichedOrders = await enrichMultipleOrdersWithImages(orders);
+    res.json(enrichedOrders);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-// GET /api/orders/:id - Get single order
+// GET /api/orders/:id - Get single order with enriched food image snapshots and customer review
 router.get('/:id', async (req, res) => {
   try {
-    const order = await findOrderByIdOrToken(req.params.id);
+    let order = await findOrderByIdOrToken(req.params.id);
     if (!order) return res.status(404).json({ error: 'Order not found' });
+    order = await enrichOrderItemsWithImages(order);
+
+    if (!order.review) {
+      const existingRev = await Review.findOne({ orderId: order.orderId }).lean();
+      if (existingRev) {
+        order.review = {
+          rating: existingRev.rating,
+          comment: existingRev.comment,
+          userName: existingRev.userName,
+          createdAt: existingRev.createdAt,
+        };
+      }
+    }
+
     res.json(order);
   } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/orders/:id/review - Retrieve review state for an order
+router.get('/:id/review', async (req, res) => {
+  try {
+    let targetOrder = await findOrderByIdOrToken(req.params.id);
+    if (!targetOrder && req.query?.orderId) {
+      targetOrder = await findOrderByIdOrToken(req.query.orderId);
+    }
+    if (!targetOrder) {
+      return res.status(404).json({ error: 'Order not found' });
+    }
+
+    if (targetOrder.review) {
+      return res.json({ hasReviewed: true, review: targetOrder.review });
+    }
+
+    const review = await Review.findOne({ orderId: targetOrder.orderId }).lean();
+    if (review) {
+      return res.json({ hasReviewed: true, review });
+    }
+    return res.json({ hasReviewed: false, review: null });
+  } catch (err) {
+    console.error('[Orders] Error fetching order review:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/orders/:id/review - Submit or update review for an order, propagate to items, canteen & owner view
+router.post('/:id/review', async (req, res) => {
+  try {
+    let targetOrder = await findOrderByIdOrToken(req.params.id);
+    if (!targetOrder && req.body?.orderId) {
+      targetOrder = await findOrderByIdOrToken(req.body.orderId);
+    }
+    if (!targetOrder) {
+      return res.status(404).json({ error: 'Order not found' });
+    }
+
+    // Verify order is completed before allowing review
+    const completedStatuses = ['COMPLETED', 'PICKED_UP', 'COLLECTED'];
+    const orderStatus = String(targetOrder.status || '').toUpperCase().trim();
+    if (!completedStatuses.includes(orderStatus)) {
+      return res.status(400).json({
+        error: 'Only completed orders can be reviewed.',
+      });
+    }
+
+    // Verify student ownership if studentId is provided
+    const reqStudentId = String(req.body?.studentId || req.headers['x-student-id'] || '').trim();
+    if (reqStudentId && targetOrder.studentId) {
+      const resolvedIds = await resolveStudentIdentities(reqStudentId);
+      const allowedIds = new Set([
+        reqStudentId.toLowerCase(),
+        ...resolvedIds.map(id => String(id).toLowerCase()),
+      ]);
+      if (!allowedIds.has(String(targetOrder.studentId).toLowerCase())) {
+        return res.status(403).json({
+          error: 'You can only review your own orders.',
+        });
+      }
+    }
+
+    // Rating validation (strictly 1..5)
+    const rawRating = Number(req.body?.rating);
+    if (!Number.isFinite(rawRating) || rawRating < 1 || rawRating > 5) {
+      return res.status(400).json({
+        error: 'Rating must be a number between 1 and 5.',
+      });
+    }
+    const rating = Math.round(rawRating * 10) / 10;
+
+    const rawText = req.body?.reviewText ?? req.body?.comment ?? '';
+    const comment = typeof rawText === 'string' ? rawText.trim() : '';
+    const studentName = (typeof req.body?.userName === 'string' && req.body.userName.trim())
+      ? req.body.userName.trim()
+      : (targetOrder.studentName || 'Student');
+
+    const itemSnapshots = Array.isArray(targetOrder.items)
+      ? targetOrder.items.map(it => ({
+          itemId: it.itemId || it.id || '',
+          name: it.name || '',
+          quantity: Number(it.quantity) || 1,
+          price: Number(it.price) || 0,
+          imageUrl: it.imageUrl || '',
+        }))
+      : [];
+
+    // Check existing order-level review (prevent duplicate if allowEdit === false)
+    let review = await Review.findOne({ orderId: targetOrder.orderId, isOrderReview: true });
+    if (!review) {
+      // Check legacy review for this orderId without isOrderReview flag
+      const legacyReview = await Review.findOne({ orderId: targetOrder.orderId }).sort({ createdAt: 1 });
+      if (legacyReview && req.body?.allowEdit === false) {
+        return res.status(409).json({
+          error: 'A review has already been submitted for this order.',
+          hasReviewed: true,
+        });
+      }
+      if (legacyReview && itemSnapshots.length <= 1) {
+        review = legacyReview;
+      }
+    } else if (req.body?.allowEdit === false) {
+      return res.status(409).json({
+        error: 'A review has already been submitted for this order.',
+        hasReviewed: true,
+      });
+    }
+
+    const now = new Date();
+    const firstItemId = itemSnapshots.length > 0 ? itemSnapshots[0].itemId : '';
+
+    // 1. Save or update main order-level review in Review collection
+    if (review) {
+      review.studentId = targetOrder.studentId;
+      review.userId = targetOrder.studentId;
+      review.canteenId = targetOrder.canteenId;
+      review.userName = studentName;
+      review.items = itemSnapshots;
+      review.rating = rating;
+      review.comment = comment;
+      review.reviewText = comment;
+      review.isOrderReview = true;
+      await review.save();
+    } else {
+      const reviewId = 'rev_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6);
+      review = await Review.create({
+        id: reviewId,
+        orderId: targetOrder.orderId,
+        canteenId: targetOrder.canteenId,
+        studentId: targetOrder.studentId,
+        userId: targetOrder.studentId,
+        userName: studentName,
+        itemId: firstItemId,
+        items: itemSnapshots,
+        rating: rating,
+        comment: comment,
+        reviewText: comment,
+        isOrderReview: true,
+      });
+    }
+
+    // 2. Propagate review to individual food items so other users see it on the item details & menu
+    for (const orderItem of itemSnapshots) {
+      const itId = orderItem.itemId;
+      if (!itId) continue;
+
+      let itemReview = await Review.findOne({
+        orderId: targetOrder.orderId,
+        itemId: itId,
+        isOrderReview: { $ne: true },
+      });
+      if (itemReview) {
+        itemReview.studentId = targetOrder.studentId;
+        itemReview.userId = targetOrder.studentId;
+        itemReview.canteenId = targetOrder.canteenId;
+        itemReview.rating = rating;
+        itemReview.comment = comment;
+        itemReview.reviewText = comment;
+        itemReview.userName = studentName;
+        itemReview.items = [orderItem];
+        await itemReview.save();
+      } else if (review.itemId !== itId || itemSnapshots.length > 1) {
+        await Review.create({
+          id: 'rev_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6),
+          orderId: targetOrder.orderId,
+          canteenId: targetOrder.canteenId,
+          studentId: targetOrder.studentId,
+          userId: targetOrder.studentId,
+          userName: studentName,
+          itemId: itId,
+          items: [orderItem],
+          rating: rating,
+          comment: comment,
+          reviewText: comment,
+          isOrderReview: false,
+        });
+      }
+
+      // Recalculate average rating & review count for the food item
+      const allItemReviews = await Review.find({ itemId: itId });
+      const totalItemReviews = allItemReviews.length;
+      if (totalItemReviews > 0) {
+        const avg = Math.round((allItemReviews.reduce((sum, r) => sum + r.rating, 0) / totalItemReviews) * 10) / 10;
+        const itemFilter = mongoose.Types.ObjectId.isValid(itId)
+          ? { $or: [{ id: itId }, { _id: itId }] }
+          : { id: itId };
+        await Item.updateOne(
+          itemFilter,
+          { $set: { rating: avg, reviewCount: totalItemReviews } }
+        );
+      }
+    }
+
+    // 3. Persist review directly on the order document so owner sees it on the owner side
+    const reviewData = {
+      reviewId: review.id,
+      studentId: targetOrder.studentId,
+      canteenId: targetOrder.canteenId,
+      rating: rating,
+      comment: comment,
+      reviewText: comment,
+      userName: studentName,
+      items: itemSnapshots,
+      createdAt: review.createdAt || now,
+      updatedAt: now,
+    };
+    await Order.updateOne(
+      { _id: targetOrder._id },
+      { $set: { review: reviewData } }
+    );
+
+    // 4. Recalculate canteen averageRating & reviewCount
+    try {
+      const canteenOrderReviews = await Review.find({
+        canteenId: targetOrder.canteenId,
+        isOrderReview: true,
+      }).select('rating').lean();
+      const totalCanteenReviews = canteenOrderReviews.length;
+      const canteenAvg = totalCanteenReviews > 0
+        ? Math.round((canteenOrderReviews.reduce((sum, r) => sum + (Number(r.rating) || 0), 0) / totalCanteenReviews) * 10) / 10
+        : 0;
+      await Canteen.updateOne(
+        { id: targetOrder.canteenId },
+        { $set: { averageRating: canteenAvg, reviewCount: totalCanteenReviews } }
+      );
+    } catch (_canteenErr) {}
+
+    // Notify owner in real time via WebSockets
+    try {
+      const socketService = require('../services/socketService');
+      socketService.broadcastOrderStatus(targetOrder.orderId, targetOrder.status, {
+        ...targetOrder,
+        review: reviewData,
+      });
+    } catch (_wsErr) {}
+
+    res.json({
+      success: true,
+      message: 'Review submitted successfully.',
+      hasReviewed: true,
+      review: review,
+    });
+  } catch (err) {
+    console.error('[Orders] Error submitting order review:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/orders/:id/repeat-check - Authoritative backend validation for repeating order items
+router.get('/:id/repeat-check', async (req, res) => {
+  try {
+    const targetOrder = await findOrderByIdOrToken(req.params.id);
+    if (!targetOrder) {
+      return res.status(404).json({ error: 'Order not found' });
+    }
+
+    const canteen = await Canteen.findOne({ id: targetOrder.canteenId })
+      .select('id name isOpen closeReason betweenBlocks floorInfo location packagingCharge taxRate')
+      .lean();
+
+    if (!canteen) {
+      return res.status(404).json({ error: 'Canteen associated with this order no longer exists.' });
+    }
+
+    if (canteen.isOpen === false) {
+      return res.json({
+        success: false,
+        canteenClosed: true,
+        canteen: {
+          id: canteen.id,
+          name: canteen.name,
+          isOpen: false,
+          closeReason: canteen.closeReason || 'Kitchen is currently closed.',
+        },
+        message: `${canteen.name} is currently closed. ${canteen.closeReason || 'New orders are paused.'}`,
+        availableItems: [],
+        unavailableItems: (targetOrder.items || []).map(it => ({
+          itemId: it.itemId,
+          name: it.name,
+          reason: 'Canteen is closed',
+        })),
+        priceChangedItems: [],
+      });
+    }
+
+    const orderItems = targetOrder.items || [];
+    const itemIds = orderItems.map(it => it.itemId).filter(Boolean);
+    const itemNames = orderItems.map(it => it.name).filter(Boolean);
+
+    const dbItems = await Item.find({
+      canteenId: targetOrder.canteenId,
+      $or: [
+        { id: { $in: itemIds } },
+        { name: { $in: itemNames } },
+      ],
+    }).lean();
+
+    const dbItemMapById = new Map(dbItems.map(d => [d.id, d]));
+    const dbItemMapByName = new Map(dbItems.map(d => [(d.name || '').toLowerCase().trim(), d]));
+
+    const availableItems = [];
+    const unavailableItems = [];
+    const priceChangedItems = [];
+
+    for (const it of orderItems) {
+      const match = (it.itemId && dbItemMapById.get(it.itemId)) ||
+                    (it.name && dbItemMapByName.get((it.name || '').toLowerCase().trim()));
+
+      if (!match) {
+        unavailableItems.push({
+          itemId: it.itemId,
+          name: it.name,
+          reason: 'Item no longer on canteen menu',
+        });
+        continue;
+      }
+
+      if (match.available === false || (typeof match.stock === 'number' && match.stock <= 0)) {
+        unavailableItems.push({
+          itemId: match.id,
+          name: match.name,
+          reason: 'Item is currently unavailable in the kitchen',
+        });
+        continue;
+      }
+
+      const currentPrice = typeof match.price === 'number' ? match.price : it.price;
+      const isPriceChanged = currentPrice !== it.price;
+      if (isPriceChanged) {
+        priceChangedItems.push({
+          itemId: match.id,
+          name: match.name,
+          oldPrice: it.price,
+          newPrice: currentPrice,
+        });
+      }
+
+      availableItems.push({
+        id: match.id,
+        itemId: match.id,
+        name: match.name,
+        price: currentPrice,
+        historicalPrice: it.price,
+        quantity: it.quantity || 1,
+        prepMinutes: match.prepMinutes || it.prepMinutes || 7,
+        imageUrl: match.imageUrl || it.imageUrl || '',
+        category: match.category || 'QUICK_ORDER',
+        description: match.description || '',
+        isAvailable: true,
+        selectedOption: it.selectedOption || null,
+        selectedAddons: it.selectedAddons || [],
+      });
+    }
+
+    return res.json({
+      success: true,
+      canteenClosed: false,
+      canteen: {
+        id: canteen.id,
+        name: canteen.name,
+        isOpen: true,
+        betweenBlocks: canteen.betweenBlocks || '',
+        floorInfo: canteen.floorInfo || '',
+        location: canteen.location || '',
+      },
+      allAvailable: unavailableItems.length === 0 && availableItems.length > 0,
+      noneAvailable: availableItems.length === 0,
+      availableItems,
+      unavailableItems,
+      priceChangedItems,
+    });
+  } catch (err) {
+    console.error('[Orders] Error checking repeat order:', err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -1170,7 +1638,7 @@ router.post('/', async (req, res) => {
         { id: { $in: itemIds } },
         { name: { $in: itemNames } },
       ],
-    }).select('id name price prepMinutes available stock canteenId').lean();
+    }).select('id name price prepMinutes available stock canteenId imageUrl').lean();
 
     const prepMapById = new Map(dbItems.map(d => [d.id, d]));
     const prepMapByName = new Map(dbItems.map(d => [(d.name || '').toLowerCase().trim(), d]));
@@ -1218,6 +1686,7 @@ router.post('/', async (req, res) => {
         quantity: q,
         subtotal: subtotal,
         prepMinutes: matchItem.prepMinutes || it.prepMinutes || 7,
+        imageUrl: matchItem.imageUrl || it.imageUrl || '',
         selectedOption: it.selectedOption || null,
         selectedAddons: Array.isArray(it.selectedAddons) ? it.selectedAddons : [],
       });
@@ -1251,6 +1720,16 @@ router.post('/', async (req, res) => {
 
     if (!orderData.orderId) {
       orderData.orderId = 'ORD-' + now.getTime() + '-' + Math.floor(1000 + Math.random() * 9000);
+    }
+
+    // Set payment method and status authoritatively
+    const rawPaymentMethod = String(orderData.paymentMethod || 'RAZORPAY').trim().toUpperCase();
+    if (rawPaymentMethod === 'PAY_AT_PICKUP' || rawPaymentMethod === 'COUNTER' || rawPaymentMethod === 'CASH') {
+      orderData.paymentMethod = 'PAY_AT_PICKUP';
+      orderData.paymentStatus = 'PENDING';
+    } else {
+      orderData.paymentMethod = 'RAZORPAY';
+      orderData.paymentStatus = (orderData.razorpayPaymentId || orderData.paymentStatus === 'PAID') ? 'PAID' : 'PENDING';
     }
 
     // Student orders MUST enter initial 'PENDING' state awaiting owner confirmation.
@@ -1821,6 +2300,53 @@ router.patch('/:id/status', async (req, res) => {
     res.json(updated);
   } catch (err) {
     res.status(400).json({ error: err.message });
+  }
+});
+
+// PATCH /api/orders/:id/confirm-payment - Authorised canteen owner confirms cash/offline payment at pickup
+router.patch('/:id/confirm-payment', async (req, res) => {
+  try {
+    const targetOrder = await findOrderByIdOrToken(req.params.id);
+    if (!targetOrder) {
+      return res.status(404).json({ success: false, error: 'Order not found' });
+    }
+
+    const changedBy = req.body.changedBy || req.headers['x-owner-id'] || 'OWNER';
+    const now = new Date();
+    const nowLocal = formatIstDateTime(now);
+
+    const updated = await Order.findOneAndUpdate(
+      { _id: targetOrder._id },
+      {
+        $set: {
+          paymentStatus: 'PAID',
+        },
+        $push: {
+          statusHistory: {
+            status: targetOrder.status,
+            previousStatus: targetOrder.status,
+            timestamp: now,
+            timestampLocal: nowLocal,
+            changedBy,
+            changedByRole: 'OWNER',
+          },
+        },
+      },
+      { new: true }
+    );
+
+    try {
+      broadcastOrderStatus(updated);
+    } catch (_) {}
+
+    return res.json({
+      success: true,
+      message: 'Payment confirmed as received',
+      order: updated,
+    });
+  } catch (err) {
+    console.error('[Orders] Error confirming payment:', err);
+    return res.status(500).json({ success: false, error: err.message || 'Failed to update payment status' });
   }
 });
 

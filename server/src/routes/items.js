@@ -5,8 +5,42 @@ const Item = require('../models/Item');
 const Review = require('../models/Review');
 const { cloudinary, upload } = require('../config/cloudinary');
 const { generateItemDescription } = require('../services/geminiService');
+const { broadcastItemUpdate } = require('../services/socketService');
 
 function invalidateCanteenCache(canteenId) {
+}
+
+/**
+ * Extract Cloudinary public_id from a secure_url if cloudinaryPublicId wasn't stored.
+ */
+function extractCloudinaryPublicId(imageUrl) {
+  if (!imageUrl || typeof imageUrl !== 'string' || !imageUrl.includes('res.cloudinary.com')) {
+    return null;
+  }
+  try {
+    const uploadMarker = '/upload/';
+    const idx = imageUrl.indexOf(uploadMarker);
+    if (idx === -1) return null;
+    let rest = imageUrl.substring(idx + uploadMarker.length);
+    // Strip optional version prefix like v1712345678/
+    rest = rest.replace(/^v\d+\//, '');
+    // Strip file extension
+    const lastDot = rest.lastIndexOf('.');
+    return lastDot > 0 ? rest.substring(0, lastDot) : rest;
+  } catch (_e) {
+    return null;
+  }
+}
+
+async function deleteCloudinaryAsset(publicId, fallbackUrl) {
+  const targetId = publicId || extractCloudinaryPublicId(fallbackUrl);
+  if (!targetId) return;
+  try {
+    await cloudinary.uploader.destroy(targetId);
+    console.log(`Deleted Cloudinary asset: ${targetId}`);
+  } catch (cloudErr) {
+    console.error('Failed to delete image from Cloudinary:', cloudErr.message);
+  }
 }
 
 // GET /api/items - List all items across campus (Always fresh from MongoDB)
@@ -69,13 +103,37 @@ router.post('/upload-image', upload.single('image'), async (req, res) => {
 // POST /api/items - Create or upsert an item in MongoDB
 router.post('/', async (req, res) => {
   try {
-    const itemData = req.body;
+    const itemData = { ...req.body };
+    const existingItem = itemData.id ? await Item.findOne({ id: itemData.id }).lean() : null;
+
+    if (existingItem) {
+      const hadImage = Boolean(existingItem.cloudinaryPublicId || existingItem.imageUrl);
+      const isRemovingImage = itemData.imageUrl === '' && hadImage;
+      const isReplacingImage =
+        Boolean(itemData.imageUrl) &&
+        Boolean(existingItem.imageUrl) &&
+        itemData.imageUrl !== existingItem.imageUrl;
+
+      if (isRemovingImage || isReplacingImage) {
+        await deleteCloudinaryAsset(existingItem.cloudinaryPublicId, existingItem.imageUrl);
+      }
+
+      if (isRemovingImage) {
+        itemData.imageUrl = '';
+        itemData.cloudinaryPublicId = null;
+        itemData.isCustom = false;
+      }
+    }
+
     const item = await Item.findOneAndUpdate(
       { id: itemData.id },
       itemData,
       { upsert: true, new: true }
     );
-    if (item && item.canteenId) invalidateCanteenCache(item.canteenId);
+    if (item && item.canteenId) {
+      invalidateCanteenCache(item.canteenId);
+      broadcastItemUpdate(item.canteenId, item.id);
+    }
     res.status(201).json(item);
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -108,7 +166,10 @@ router.patch('/:id/availability', async (req, res) => {
     item.updatedAt = new Date();
     await item.save();
 
-    if (item.canteenId) invalidateCanteenCache(item.canteenId);
+    if (item.canteenId) {
+      invalidateCanteenCache(item.canteenId);
+      broadcastItemUpdate(item.canteenId, item.id);
+    }
 
     return res.status(200).json({
       success: true,
@@ -151,7 +212,10 @@ router.patch('/:id/stock', async (req, res) => {
     item.updatedAt = new Date();
     await item.save();
 
-    if (item.canteenId) invalidateCanteenCache(item.canteenId);
+    if (item.canteenId) {
+      invalidateCanteenCache(item.canteenId);
+      broadcastItemUpdate(item.canteenId, item.id);
+    }
     res.json(item);
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -164,16 +228,12 @@ router.delete('/:id', async (req, res) => {
     const item = await Item.findOne({ id: req.params.id });
     if (!item) return res.status(404).json({ error: 'Item not found' });
 
-    if (item.cloudinaryPublicId) {
-      try {
-        await cloudinary.uploader.destroy(item.cloudinaryPublicId);
-        console.log(`Deleted Cloudinary asset: ${item.cloudinaryPublicId}`);
-      } catch (cloudErr) {
-        console.error('Failed to delete image from Cloudinary:', cloudErr.message);
-      }
-    }
+    await deleteCloudinaryAsset(item.cloudinaryPublicId, item.imageUrl);
 
-    if (item.canteenId) invalidateCanteenCache(item.canteenId);
+    if (item.canteenId) {
+      invalidateCanteenCache(item.canteenId);
+      broadcastItemUpdate(item.canteenId, item.id);
+    }
     await Item.deleteOne({ id: req.params.id });
     res.json({ success: true, message: 'Item and associated image deleted successfully' });
   } catch (err) {

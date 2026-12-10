@@ -17,6 +17,10 @@ const canteenSchema = new mongoose.Schema(
     packagingCharge: { type: Number, default: 10 },
     taxRate: { type: Number, default: 0.05 },
     supportsScheduling: { type: Boolean, default: true },
+    supportsPayAtPickup: { type: Boolean, default: true },
+    supportsPayOnline: { type: Boolean, default: true },
+    averageRating: { type: Number, default: 0 },
+    reviewCount: { type: Number, default: 0 },
   },
   { timestamps: true }
 );

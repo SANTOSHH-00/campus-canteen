@@ -6,8 +6,8 @@
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 
 # Keep All QuickBite Data & API Models (Moshi / Serialization)
--keep class com.example.data.** { *; }
--keep class com.example.ui.state.** { *; }
+-keep class com.kadalisantosh.quickbite.data.** { *; }
+-keep class com.kadalisantosh.quickbite.ui.state.** { *; }
 
 # Moshi rules
 -dontwarn com.squareup.moshi.**
@@ -57,3 +57,10 @@
 
 # Compose runtime rules
 -keep class androidx.compose.runtime.** { *; }
+
+# Razorpay Checkout & optional Google Pay / Tez (nbu.paisa) references
+-dontwarn com.google.android.apps.nbu.paisa.inapp.client.api.PaymentsClient
+-dontwarn com.google.android.apps.nbu.paisa.inapp.client.api.Wallet
+-dontwarn com.google.android.apps.nbu.paisa.inapp.client.api.WalletUtils
+-dontwarn proguard.annotation.Keep
+-dontwarn proguard.annotation.KeepClassMembers

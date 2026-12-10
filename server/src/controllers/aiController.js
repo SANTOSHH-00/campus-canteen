@@ -4,6 +4,8 @@ const crypto = require('crypto');
 const uuidv4 = () => crypto.randomUUID();
 const { buildAiContext } = require('../services/aiContextService');
 const { generateAiResponse, streamAiResponse } = require('../services/geminiService');
+const aiMemoryService = require('../services/aiMemoryService');
+const { resolveStudentIdentities, executeManageCart, executeGetCartDetails, executeInitiateCheckout } = require('../services/aiToolsService');
 const AiFeedback = require('../models/AiFeedback');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'quickbite-super-secure-jwt-secret-key-2026';
@@ -32,8 +34,21 @@ function extractStudent(req) {
   }
 
   if (!isAuthenticated) {
-    studentId = 'guest_student';
-    studentName = req.headers['x-student-name'] || req.body?.studentName || 'Student';
+    const headerSid = String(req.headers['x-student-id'] || req.body?.studentId || '').trim();
+    const headerReg = String(req.headers['x-student-reg'] || '').trim();
+    const headerEmail = String(req.headers['x-student-email'] || '').trim();
+    const headerName = String(req.headers['x-student-name'] || req.body?.studentName || '').trim();
+    const isGuestId = !headerSid || headerSid === 'guest_student' || headerSid === 'student_guest' || headerSid.toLowerCase().includes('guest');
+    if (!isGuestId || headerReg || headerEmail) {
+      studentId = (!isGuestId ? headerSid : '') || headerReg || headerEmail;
+      studentEmail = headerEmail;
+      registrationNumber = headerReg;
+      studentName = headerName || 'Student';
+      isAuthenticated = true;
+    } else {
+      studentId = 'guest_student';
+      studentName = headerName || 'Student';
+    }
   }
 
   return { studentId, studentEmail, registrationNumber, studentName, isAuthenticated };
@@ -65,37 +80,64 @@ async function handleChatStream(req, res) {
     };
 
     const contextStartTime = Date.now();
-    const { contextText, recommendedItems, activeOrders, trackedOrder, greetingData } = await buildAiContext({
+    const {
+      intent,
+      orderQueryError,
+      contextText,
+      recommendedItems,
+      activeOrders,
+      trackedOrder,
+      greetingData,
+      allCanteens,
+      studentMemory,
+    } = await buildAiContext({
       studentId,
       studentEmail,
       registrationNumber,
       studentName,
       message: message.trim(),
       selectedCanteenId: canteenId || '',
+      conversationHistory: conversationHistory || [],
+      isAuthenticated,
     });
     const contextDuration = Date.now() - contextStartTime;
     const messageId = uuidv4();
 
-    const metaPayload = {
-      type: 'meta',
-      messageId,
-      recommendedItems,
-      activeOrders: activeOrders || [],
-      trackedOrder: trackedOrder || null,
-      greetingData: greetingData || null,
-      contextDurationMs: contextDuration,
-    };
-    res.write(`data: ${JSON.stringify(metaPayload)}\n\n`);
+    const effectiveHistory = (Array.isArray(conversationHistory) && conversationHistory.length > 0)
+      ? conversationHistory
+      : (studentMemory?.interactionHistory?.recentMessages || []).map(m => ({ role: m.role, content: m.content }));
 
     let firstTokenTime = null;
     let fullReply = '';
+    let metaSent = false;
+
+    const isTrackingIntent = intent === 'ORDER_TRACKING' || intent === 'ORDER_HISTORY';
+    const contextActiveOrders = isTrackingIntent ? (activeOrders || []) : [];
+    const contextTrackedOrder = isTrackingIntent ? (trackedOrder || null) : null;
 
     const streamResult = await streamAiResponse({
       userMessage: message.trim(),
       verifiedContext: contextText,
-      conversationHistory: conversationHistory || [],
+      conversationHistory: effectiveHistory,
       authenticatedStudent,
       requestContext,
+      onMeta: (uiData = {}) => {
+        metaSent = true;
+        const metaPayload = {
+          type: 'meta',
+          messageId,
+          intent,
+          recommendedItems: uiData.recommendedItems || recommendedItems || [],
+          activeOrders: uiData.activeOrders ?? contextActiveOrders,
+          trackedOrder: uiData.trackedOrder ?? contextTrackedOrder,
+          cartState: uiData.cartState || null,
+          checkoutSummary: uiData.checkoutSummary || null,
+          quantityOptions: uiData.quantityOptions || null,
+          greetingData: greetingData || null,
+          contextDurationMs: contextDuration,
+        };
+        res.write(`data: ${JSON.stringify(metaPayload)}\n\n`);
+      },
       onChunk: (chunk) => {
         if (!firstTokenTime) {
           firstTokenTime = Date.now() - startTime;
@@ -105,16 +147,53 @@ async function handleChatStream(req, res) {
       },
     });
 
-    const suggestions = generateContextualSuggestions(message, activeOrders);
+    if (!metaSent) {
+      const uiData = streamResult.uiData || {};
+      res.write(`data: ${JSON.stringify({
+        type: 'meta',
+        messageId,
+        intent,
+        recommendedItems: uiData.recommendedItems || [],
+        activeOrders: uiData.activeOrders ?? contextActiveOrders,
+        trackedOrder: uiData.trackedOrder ?? contextTrackedOrder,
+        cartState: uiData.cartState || null,
+        checkoutSummary: uiData.checkoutSummary || null,
+        quantityOptions: uiData.quantityOptions || null,
+        greetingData: greetingData || null,
+        contextDurationMs: contextDuration,
+      })}\n\n`);
+    }
+
+    const finalReplyText = fullReply || streamResult.reply;
+    if (isAuthenticated && !streamResult.serviceUnavailable) {
+      await aiMemoryService.updateMemoryAfterTurn({
+        authenticatedStudent,
+        userMessage: message.trim(),
+        assistantReply: finalReplyText,
+        toolCallsExecuted: streamResult.toolCallsExecuted || [],
+        allCanteens: allCanteens || [],
+      });
+    }
+
+    const uiData = streamResult.uiData || {};
+    const suggestions = generateContextualSuggestions(message, uiData.activeOrders ?? contextActiveOrders, uiData);
     const totalDuration = Date.now() - startTime;
 
     const donePayload = {
       type: 'done',
       messageId,
-      fullReply: fullReply || streamResult.reply,
+      intent,
+      serviceUnavailable: Boolean(streamResult.serviceUnavailable || orderQueryError),
+      fullReply: finalReplyText,
       modelUsed: streamResult.modelUsed,
       toolCallsExecuted: streamResult.toolCallsExecuted || [],
       suggestions,
+      recommendedItems: uiData.recommendedItems || [],
+      activeOrders: uiData.activeOrders ?? contextActiveOrders,
+      trackedOrder: uiData.trackedOrder ?? contextTrackedOrder,
+      cartState: uiData.cartState || null,
+      checkoutSummary: uiData.checkoutSummary || null,
+      quantityOptions: uiData.quantityOptions || null,
       firstTokenMs: firstTokenTime || totalDuration,
       totalDurationMs: totalDuration,
     };
@@ -152,38 +231,73 @@ async function handleChat(req, res) {
       cartCanteenId: req.body?.cartCanteenId || canteenId || '',
     };
 
-    const { contextText, recommendedItems, activeOrders, trackedOrder, greetingData } = await buildAiContext({
+    const {
+      intent,
+      orderQueryError,
+      contextText,
+      recommendedItems,
+      activeOrders,
+      trackedOrder,
+      greetingData,
+      allCanteens,
+      studentMemory,
+    } = await buildAiContext({
       studentId,
       studentEmail,
       registrationNumber,
       studentName,
       message: message.trim(),
       selectedCanteenId: canteenId || '',
+      conversationHistory: conversationHistory || [],
+      isAuthenticated,
     });
 
-    const { reply, modelUsed, toolCallsExecuted } = await generateAiResponse({
+    const effectiveHistory = (Array.isArray(conversationHistory) && conversationHistory.length > 0)
+      ? conversationHistory
+      : (studentMemory?.interactionHistory?.recentMessages || []).map(m => ({ role: m.role, content: m.content }));
+
+    const { reply, modelUsed, toolCallsExecuted, uiData = {}, serviceUnavailable } = await generateAiResponse({
       userMessage: message.trim(),
       verifiedContext: contextText,
-      conversationHistory: conversationHistory || [],
+      conversationHistory: effectiveHistory,
       authenticatedStudent,
       requestContext,
     });
 
+    if (isAuthenticated && !serviceUnavailable) {
+      await aiMemoryService.updateMemoryAfterTurn({
+        authenticatedStudent,
+        userMessage: message.trim(),
+        assistantReply: reply,
+        toolCallsExecuted: toolCallsExecuted || [],
+        allCanteens: allCanteens || [],
+      });
+    }
+
+    const isTrackingIntent = intent === 'ORDER_TRACKING' || intent === 'ORDER_HISTORY';
     const messageId = uuidv4();
-    const suggestions = generateContextualSuggestions(message, activeOrders);
+    const effectiveActiveOrders = uiData.activeOrders ?? (isTrackingIntent ? activeOrders : []) ?? [];
+    const effectiveTrackedOrder = uiData.trackedOrder ?? (isTrackingIntent ? trackedOrder : null) ?? null;
+    const effectiveRecommended = uiData.recommendedItems || recommendedItems || [];
+    const suggestions = generateContextualSuggestions(message, effectiveActiveOrders, uiData);
     const durationMs = Date.now() - startTime;
 
     return res.json({
       success: true,
       messageId,
+      intent,
+      serviceUnavailable: Boolean(serviceUnavailable || orderQueryError),
       reply,
       modelUsed,
       toolCallsExecuted: toolCallsExecuted || [],
       suggestions,
-      recommendedItems,
-      hasActiveOrders: activeOrders && activeOrders.length > 0,
-      trackedOrder: trackedOrder || null,
-      activeOrders: activeOrders || [],
+      recommendedItems: effectiveRecommended,
+      hasActiveOrders: effectiveActiveOrders.length > 0,
+      trackedOrder: effectiveTrackedOrder,
+      activeOrders: effectiveActiveOrders,
+      cartState: uiData.cartState || null,
+      checkoutSummary: uiData.checkoutSummary || null,
+      quantityOptions: uiData.quantityOptions || null,
       greetingData: greetingData || null,
       durationMs,
     });
@@ -291,31 +405,51 @@ async function handleFeedbackAnalytics(req, res) {
   }
 }
 
-// Generates contextual follow-up quick suggestion chips based on query intent
-function generateContextualSuggestions(userMessage, activeOrders) {
+// Generates contextual follow-up quick suggestion chips based on query intent & UI state
+function generateContextualSuggestions(userMessage, activeOrders, uiData = {}) {
+  if (uiData.checkoutSummary) {
+    return [
+      "Edit Order",
+      "Add more items",
+    ];
+  }
+  if (uiData.cartState && !uiData.cartState.isEmpty && uiData.cartState.itemCount > 0) {
+    return [
+      "Continue to Checkout",
+      "View cart",
+      "Add more items",
+    ];
+  }
   const query = (userMessage || '').toLowerCase();
 
-  if (query.includes('order') || query.includes('track') || query.includes('ready')) {
+  if (query.includes('track') || query.includes('status') || query.includes('where is my')) {
+    if (!activeOrders || activeOrders.length === 0) {
+      return [
+        "View order history",
+        "What's popular today?",
+        "Suggest something under ₹50",
+      ];
+    }
     return [
-      "Find food under ₹100",
       "What's popular today?",
+      "Suggest something under ₹50",
       "Explore available canteens",
     ];
   }
 
-  if (query.includes('recommend') || query.includes('eat') || query.includes('food') || query.includes('price')) {
+  if (query.includes('recommend') || query.includes('eat') || query.includes('popular') || query.includes('price')) {
     return [
-      "Track my latest order",
-      "Find food under ₹100",
-      "What's popular today?",
+      "Suggest something new",
+      "Suggest something under ₹50",
+      "Track my orders",
     ];
   }
 
   return [
-    "Recommend something tasty",
     "What's popular today?",
-    "Find food under ₹100",
-    "Where is my order?",
+    "Suggest something under ₹50",
+    "Track my orders",
+    "What do I usually eat?",
   ];
 }
 
@@ -333,10 +467,124 @@ function getInitialSuggestions(req, res) {
   });
 }
 
+// GET /api/ai/memory - Retrieve authenticated student's long-term memory & recent conversation
+async function handleGetMemory(req, res) {
+  try {
+    const authStudent = extractStudent(req);
+    if (!authStudent.isAuthenticated) {
+      return res.status(401).json({ success: false, error: 'Authentication required to access AI memory.' });
+    }
+    const [memory, identities] = await Promise.all([
+      aiMemoryService.getStudentMemory(authStudent),
+      resolveStudentIdentities(authStudent),
+    ]);
+    const Canteen = require('../models/Canteen');
+    const allCanteens = await Canteen.find({}).lean().catch(() => []);
+    const orderingContext = await aiMemoryService.computeOrderingContext(identities, allCanteens);
+
+    return res.json({
+      success: true,
+      preferences: memory?.preferences || {},
+      interactionHistory: {
+        discussedItems: memory?.interactionHistory?.discussedItems || [],
+        conversationSummary: memory?.interactionHistory?.conversationSummary || '',
+        recentMessages: (memory?.interactionHistory?.recentMessages || []).slice(-16),
+      },
+      orderingContext,
+    });
+  } catch (err) {
+    console.error('[AIController] Error getting memory:', err);
+    return res.status(500).json({ success: false, error: 'Failed to retrieve AI memory.' });
+  }
+}
+
+// PUT /api/ai/memory/preferences - Update or manage remembered preferences
+async function handleUpdatePreferences(req, res) {
+  try {
+    const authStudent = extractStudent(req);
+    if (!authStudent.isAuthenticated) {
+      return res.status(401).json({ success: false, error: 'Authentication required.' });
+    }
+    const updated = await aiMemoryService.updateUserPreferences(authStudent, req.body || {});
+    return res.json({
+      success: true,
+      preferences: updated?.preferences || {},
+    });
+  } catch (err) {
+    console.error('[AIController] Error updating preferences:', err);
+    return res.status(500).json({ success: false, error: 'Failed to update preferences.' });
+  }
+}
+
+// DELETE /api/ai/memory - Clear conversational memory, preferences, or all memory
+async function handleClearMemory(req, res) {
+  try {
+    const authStudent = extractStudent(req);
+    if (!authStudent.isAuthenticated) {
+      return res.status(401).json({ success: false, error: 'Authentication required.' });
+    }
+    const scope = String(req.query.scope || req.body?.scope || 'conversation').toLowerCase();
+    const validScope = ['conversation', 'preferences', 'all'].includes(scope) ? scope : 'conversation';
+    await aiMemoryService.clearStudentMemory(authStudent, validScope);
+    return res.json({
+      success: true,
+      scope: validScope,
+      message: validScope === 'preferences'
+        ? 'Remembered food preferences cleared.'
+        : validScope === 'all'
+          ? 'All MunchMate memory cleared.'
+          : 'Conversational memory cleared.',
+    });
+  } catch (err) {
+    console.error('[AIController] Error clearing memory:', err);
+    return res.status(500).json({ success: false, error: 'Failed to clear memory.' });
+  }
+}
+
+// POST /api/ai/cart/action - Direct interactive cart/checkout action from in-chat UI cards
+async function handleCartAction(req, res) {
+  try {
+    const authStudent = extractStudent(req);
+    if (!authStudent.isAuthenticated) {
+      return res.status(401).json({ success: false, error: 'Authentication required.' });
+    }
+    const { action, dishNameOrId, quantity, canteenId, fulfillmentType, cartItems, cartCanteenId } = req.body || {};
+    const requestContext = {
+      selectedCanteenId: canteenId || '',
+      cartItems: cartItems || [],
+      cartCanteenId: cartCanteenId || canteenId || '',
+    };
+
+    if (action === 'checkout') {
+      const checkoutRes = await executeInitiateCheckout({ fulfillmentType: fulfillmentType || 'TAKEAWAY' }, authStudent, requestContext);
+      return res.status(checkoutRes.success ? 200 : 400).json(checkoutRes);
+    }
+
+    if (action === 'get') {
+      const cartRes = await executeGetCartDetails({ fulfillmentType: fulfillmentType || 'TAKEAWAY' }, authStudent, requestContext);
+      return res.json(cartRes);
+    }
+
+    const cartRes = await executeManageCart(
+      { action, dishNameOrId, quantity, canteenId },
+      authStudent,
+      requestContext
+    );
+    return res.status(cartRes.success ? 200 : 400).json(cartRes);
+  } catch (err) {
+    console.error('[AIController] Cart action error:', err);
+    return res.status(500).json({ success: false, error: 'Failed to update cart.' });
+  }
+}
+
 module.exports = {
   handleChat,
   handleChatStream,
   handleFeedback,
   handleFeedbackAnalytics,
   getInitialSuggestions,
+  handleGetMemory,
+  handleUpdatePreferences,
+  handleClearMemory,
+  handleCartAction,
 };

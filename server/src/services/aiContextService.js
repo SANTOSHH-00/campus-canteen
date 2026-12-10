@@ -9,7 +9,10 @@ const Order = require('../models/Order');
 const Canteen = require('../models/Canteen');
 const Item = require('../models/Item');
 const User = require('../models/User');
-const { TERMINAL_STATUSES, buildOrderTimeline } = require('./aiToolsService');
+const Cart = require('../models/Cart');
+const { TERMINAL_STATUSES, buildOrderTimeline, resolveStudentIdentities, buildOrderOwnershipFilter } = require('./aiToolsService');
+const { getStudentMemory, computeOrderingContext } = require('./aiMemoryService');
+const { INTENTS, classifyIntent } = require('./aiIntentService');
 
 const ACTIVE_STATUS_LIST = [
   'NEW', 'WAITING', 'PLACED', 'PENDING', 'CONFIRMED', 'ACCEPTED', 'PREPARING', 'READY', 'READY_FOR_PICKUP',
@@ -89,22 +92,30 @@ function getStatusHumanDescription(status, orderId, tokenNumber) {
 /**
  * Maps a MongoDB order document to a clean DTO for client tracking UI
  */
-function mapOrderToDto(o) {
+function mapOrderToDto(o, canteenNameMap = {}) {
   if (!o) return null;
   const itemsSummary = (o.items || []).map(i => `${i.name} x${i.quantity}`).join(', ');
   const token = o.tokenNumber || (o.orderId && o.orderId.length >= 3 ? o.orderId.slice(-3) : '001');
+  const resolvedCanteenName = o.pickupCanteenName || o.canteenName || canteenNameMap[o.canteenId] || o.canteenId || 'Campus Canteen';
   return {
     orderId: o.orderId || '',
     tokenNumber: token,
     canteenId: o.canteenId || '',
-    canteenName: o.pickupCanteenName || o.canteenName || o.canteenId || 'Campus Canteen',
+    canteenName: resolvedCanteenName,
     status: (o.status || 'NEW').toUpperCase().trim(),
     paymentStatus: o.paymentStatus || 'PAID',
     totalAmount: typeof o.totalAmount === 'number' ? o.totalAmount : parseFloat(o.totalAmount || 0),
-    orderDate: o.orderDate || (o.orderPlacedAt ? new Date(o.orderPlacedAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) : 'Today'),
-    estimatedReadyTime: o.estimatedReadyTime || o.estimatedCompletionTime || '5-10 mins',
+    orderDate: o.orderDate || o.orderPlacedAtLocal || (o.orderPlacedAt ? new Date(o.orderPlacedAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) : 'Today'),
+    estimatedReadyTime: o.estimatedReadyTime || o.estimatedCompletionTime || (o.estimatedPrepMinutes ? `${o.estimatedPrepMinutes} mins` : '5-10 mins'),
+    estimatedPrepMinutes: o.estimatedPrepMinutes || null,
     pickupLocation: o.pickupLocation || o.pickupCounter || 'Counter 1',
     itemsSummary,
+    items: (o.items || []).map(i => ({
+      itemId: i.itemId || '',
+      name: i.name || '',
+      quantity: i.quantity || 1,
+      price: i.price || 0,
+    })),
     statusExplanation: getStatusHumanDescription(o.status, o.orderId, token),
     timeline: buildOrderTimeline(o),
   };
@@ -128,7 +139,9 @@ async function buildAiContext({
   registrationNumber = '',
   studentName = '',
   message = '',
-  selectedCanteenId = ''
+  selectedCanteenId = '',
+  conversationHistory = [],
+  isAuthenticated = true,
 }) {
   const normalizedQuery = message.toLowerCase().trim();
   const contextParts = [];
@@ -178,106 +191,62 @@ async function buildAiContext({
   const effectiveName = student?.name || studentName || 'Student';
   const firstName = effectiveName.trim().split(' ')[0].replace(/^./, c => c.toUpperCase());
 
-  const candidateIdentities = [
+  const uniqueIdentities = await resolveStudentIdentities({
     studentId,
-    studentId ? studentId.toLowerCase() : null,
-    registrationNumber,
-    registrationNumber ? registrationNumber.toLowerCase() : null,
     studentEmail,
-    studentEmail ? studentEmail.toLowerCase() : null,
-    student ? student.uid : null,
-    student ? student.registrationNumber : null,
-    student ? student.registrationNumber?.toLowerCase() : null,
-    student ? student.email : null,
-    student ? student.email?.toLowerCase() : null,
-  ].filter(id => id && id !== 'guest_student');
-
-  const uniqueIdentities = [...new Set(candidateIdentities)];
+    registrationNumber,
+  });
 
   contextParts.push(`AUTHENTICATED STUDENT PROFILE:
 - Full Name: ${effectiveName}
 - First Name: ${firstName}
 - Local Time of Day: ${timeOfDay} (Local Greeting: "${timeGreeting}")
-- Student Identifiers: ${uniqueIdentities.join(', ') || 'Guest'}`);
+- Selected Canteen ID: ${selectedCanteenId || 'None selected yet'}
+- Authenticated: ${Boolean(isAuthenticated && studentId && studentId !== 'guest_student')}`);
 
   if (isGreeting) {
     contextParts.push(`GREETING INSTRUCTION:
 - Student has sent a greeting ("${message.trim()}").
-- Greet the student warmly using their first name "${firstName}" and the current time greeting: "${timeGreeting}".
-- Example responses:
-  * "${timeGreeting} ${firstName}! How can I help you today?"
-  * "Hi ${firstName}! What can I get for you today?"
-- Avoid repeating greetings unnecessarily on follow-up questions.`);
+- Greet the student warmly using their first name "${firstName}" and "${timeGreeting}".
+- Avoid repeating greetings on follow-up questions.`);
   }
 
-  const isOrderRelated = normalizedQuery.includes('order') ||
-                         normalizedQuery.includes('track') ||
-                         normalizedQuery.includes('where') ||
-                         normalizedQuery.includes('status') ||
-                         normalizedQuery.includes('ready') ||
-                         normalizedQuery.includes('waiting') ||
-                         normalizedQuery.includes('history') ||
-                         normalizedQuery.includes('bought') ||
-                         normalizedQuery.includes('pickup');
-
-  const isFoodRelated = normalizedQuery.includes('food') ||
-                        normalizedQuery.includes('eat') ||
-                        normalizedQuery.includes('menu') ||
-                        normalizedQuery.includes('recommend') ||
-                        normalizedQuery.includes('popular') ||
-                        normalizedQuery.includes('veg') ||
-                        normalizedQuery.includes('price') ||
-                        normalizedQuery.includes('cost') ||
-                        normalizedQuery.includes('rate') ||
-                        normalizedQuery.includes('under') ||
-                        normalizedQuery.includes('snack') ||
-                        normalizedQuery.includes('tasty') ||
-                        normalizedQuery.includes('suggest') ||
-                        normalizedQuery.includes('breakfast') ||
-                        normalizedQuery.includes('lunch') ||
-                        normalizedQuery.includes('dinner') ||
-                        normalizedQuery.includes('available') ||
-                        normalizedQuery.includes('have') ||
-                        normalizedQuery.includes('get') ||
-                        normalizedQuery.includes('serve') ||
-                        normalizedQuery.includes('dish') ||
-                        normalizedQuery.includes('item') ||
-                        normalizedQuery.includes('pancake') ||
-                        normalizedQuery.includes('dosa') ||
-                        normalizedQuery.includes('burger') ||
-                        normalizedQuery.includes('pizza') ||
-                        normalizedQuery.includes('coffee') ||
-                        normalizedQuery.includes('tea') ||
-                        normalizedQuery.includes('shake') ||
-                        normalizedQuery.includes('juice') ||
-                        normalizedQuery.includes('sandwich') ||
-                        normalizedQuery.includes('chole') ||
-                        normalizedQuery.includes('biryani') ||
-                        normalizedQuery.includes('favourite') ||
-                        normalizedQuery.includes('favorite') ||
-                        normalizedQuery.includes('cart');
+  const intent = classifyIntent(message, conversationHistory);
+  const shouldLoadActiveOrders = intent === INTENTS.ORDER_TRACKING;
 
   const orderIdMatch = message.match(/(?:order\s*(?:number\s*|no\.?\s*|#\s*)?|#)\s*([A-Za-z0-9_-]{3,24})/i) ||
                        message.match(/\b(QB[0-9]{3,8}|ORD-[0-9]{3,14}(?:-[0-9]{3,6})?)\b/i);
-  const requestedOrderId = orderIdMatch ? orderIdMatch[1].toUpperCase() : null;
+  const requestedOrderId = (orderIdMatch && !['order', 'orders', 'status', 'maggi', 'food', 'coffee', 'tea', 'chai'].includes(orderIdMatch[1].toLowerCase()))
+    ? orderIdMatch[1].toUpperCase()
+    : null;
 
+  contextParts.push(`DETECTED INTENT: ${intent}`);
+
+  let orderQueryError = false;
   const dbPromises = [
     getCachedCanteens(),
   ];
 
-  if (uniqueIdentities.length > 0) {
-    // Active orders query: match by ANY of the student's unique IDs and exclude all terminal statuses
+  if (shouldLoadActiveOrders && uniqueIdentities.length > 0) {
     dbPromises.push(
       Order.find({
-        studentId: { $in: uniqueIdentities },
+        ...buildOrderOwnershipFilter(uniqueIdentities),
         status: { $nin: TERMINAL_STATUSES },
-      }).sort({ createdAt: -1, orderPlacedAt: -1 }).limit(10).lean()
+      })
+        .sort({ createdAt: -1, orderPlacedAt: -1 })
+        .limit(10)
+        .lean()
+        .catch(err => {
+          orderQueryError = true;
+          console.error(`[AiContextService] Active orders query failed for student=${studentId}: ${err.message}`);
+          return [];
+        })
     );
   } else {
     dbPromises.push(Promise.resolve([]));
   }
 
-  if (requestedOrderId) {
+  if (shouldLoadActiveOrders && requestedOrderId) {
     dbPromises.push(
       Order.findOne({
         $or: [
@@ -285,28 +254,68 @@ async function buildAiContext({
           { orderId: new RegExp(`^${requestedOrderId}$`, 'i') },
           { tokenNumber: requestedOrderId },
         ]
-      }).lean()
+      })
+        .lean()
+        .catch(err => {
+          orderQueryError = true;
+          console.error(`[AiContextService] Specific order query failed for orderId=${requestedOrderId}: ${err.message}`);
+          return null;
+        })
     );
   } else {
     dbPromises.push(Promise.resolve(null));
   }
 
-  if (isOrderRelated && (normalizedQuery.includes('history') || normalizedQuery.includes('past') || normalizedQuery.includes('previous'))) {
-    if (uniqueIdentities.length > 0) {
-      dbPromises.push(
-        Order.find({
-          studentId: { $in: uniqueIdentities },
-          status: { $in: TERMINAL_STATUSES },
-        }).sort({ createdAt: -1, orderPlacedAt: -1 }).limit(5).lean()
-      );
-    } else {
-      dbPromises.push(Promise.resolve([]));
-    }
-  } else {
-    dbPromises.push(Promise.resolve([]));
-  }
+  const authStudentObj = {
+    studentId,
+    studentEmail,
+    registrationNumber,
+    studentName: effectiveName,
+    isAuthenticated: isAuthenticated && studentId && studentId !== 'guest_student',
+  };
 
-  const [allCanteens, activeDbOrders, specificOrder, pastDbOrders] = await Promise.all(dbPromises);
+  dbPromises.push(getStudentMemory(authStudentObj));
+  dbPromises.push(
+    uniqueIdentities.length > 0
+      ? Cart.findOne({ studentId: { $in: uniqueIdentities } }).lean().catch(() => null)
+      : Promise.resolve(null)
+  );
+
+  const [allCanteens, activeDbOrders, specificOrder, studentMemory, currentCart] = await Promise.all(dbPromises);
+  const canteenNameMap = {};
+  (allCanteens || []).forEach(c => { canteenNameMap[c.id] = c.name; });
+
+  const orderingContext = uniqueIdentities.length > 0
+    ? await computeOrderingContext(uniqueIdentities, allCanteens)
+    : null;
+
+  if (studentMemory || (orderingContext && orderingContext.totalOrdersPlaced > 0)) {
+    const memLines = [];
+    const prefs = studentMemory?.preferences || {};
+    if (prefs.dietary && prefs.dietary !== 'unknown') memLines.push(`- Dietary Preference: ${prefs.dietary}`);
+    if (prefs.spiceLevel && prefs.spiceLevel !== 'unknown') memLines.push(`- Spice Preference: ${prefs.spiceLevel}`);
+    if (prefs.dislikedItems?.length) memLines.push(`- Dislikes / Avoids: ${prefs.dislikedItems.join(', ')}`);
+    if (prefs.preferredCanteenName) memLines.push(`- Preferred Canteen: ${prefs.preferredCanteenName}`);
+    if (prefs.explicitNotes?.length) memLines.push(`- Remembered Notes: ${prefs.explicitNotes.join('; ')}`);
+    if (studentMemory?.interactionHistory?.discussedItems?.length) {
+      memLines.push(`- Recently Discussed Items: ${studentMemory.interactionHistory.discussedItems.join(', ')}`);
+    }
+    if (studentMemory?.interactionHistory?.conversationSummary) {
+      memLines.push(`- Past Conversation Summary: ${studentMemory.interactionHistory.conversationSummary}`);
+    }
+    if (orderingContext) {
+      memLines.push(`- Total Orders Placed (Real DB): ${orderingContext.totalOrdersPlaced}`);
+      if (orderingContext.frequentlyOrderedItems?.length) {
+        memLines.push(`- Frequently Ordered Items: ${orderingContext.frequentlyOrderedItems.map(i => `${i.name} (${i.count}x)`).join(', ')}`);
+      }
+      if (orderingContext.preferredCanteen) {
+        memLines.push(`- Most Ordered Canteen: ${orderingContext.preferredCanteen.canteenName} (${orderingContext.preferredCanteen.count} orders)`);
+      }
+    }
+    if (memLines.length > 0) {
+      contextParts.push(`\nPERSONALIZED USER MEMORY & ORDERING CONTEXT:\n${memLines.join('\n')}\n---`);
+    }
+  }
 
   if (specificOrder) {
     const isOwner = uniqueIdentities.length === 0 || uniqueIdentities.some(id =>
@@ -334,55 +343,64 @@ async function buildAiContext({
 - Note: Order ID #${requestedOrderId} was not found in the system for this student.`);
   }
 
-  activeOrders = (activeDbOrders || []).map(mapOrderToDto);
+  activeOrders = shouldLoadActiveOrders ? (activeDbOrders || []).map(o => mapOrderToDto(o, canteenNameMap)) : [];
 
-  if (!trackedOrder && isOrderRelated) {
+  if (shouldLoadActiveOrders) {
+    console.info(`[AiContextService] Order tracking context: student=${studentId || 'guest'}, identities=${uniqueIdentities.length}, activeCount=${activeOrders.length}, dbError=${orderQueryError}`);
+  }
+
+  if (!trackedOrder && shouldLoadActiveOrders) {
     if (activeOrders.length === 1) {
       trackedOrder = activeOrders[0];
+    } else if (activeOrders.length > 1) {
+      if (/\b(second|2nd|order\s*2)\b/i.test(normalizedQuery)) {
+        trackedOrder = activeOrders[1] || activeOrders[0];
+      } else if (/\b(first|1st|order\s*1)\b/i.test(normalizedQuery)) {
+        trackedOrder = activeOrders[0];
+      } else if (Array.isArray(conversationHistory) && conversationHistory.length > 0) {
+        const lastAssistant = [...conversationHistory].reverse().find(m => m && m.role !== 'user' && m.content);
+        if (lastAssistant) {
+          const idInPrev = lastAssistant.content.match(/#?(ORD-[A-Za-z0-9_-]+|QB[0-9]+)/i);
+          if (idInPrev && idInPrev[1]) {
+            trackedOrder = activeOrders.find(o => o.orderId.toUpperCase() === idInPrev[1].toUpperCase()) || null;
+          }
+        }
+      }
     }
   }
 
-  if (activeOrders.length > 0) {
-    const activeListText = activeOrders.map(o => {
-      return `• Order ID: #${o.orderId}
-  Canteen: ${o.canteenName}
-  Status: ${o.status}
-  Status Explanation: ${o.statusExplanation}
-  Payment Status: ${o.paymentStatus}
-  Token Number: #${o.tokenNumber}
-  Items: ${o.itemsSummary}
-  Total: ₹${o.totalAmount}
-  Estimated Ready Time: ${o.estimatedReadyTime}`;
-    }).join('\n\n');
+  if (shouldLoadActiveOrders) {
+    if (orderQueryError) {
+      contextParts.push(`\nACTIVE ORDERS FOR THIS STUDENT:
+ERROR: Database query failed while retrieving active orders. Inform the student that the order tracking service is temporarily unavailable and DO NOT say they have no active orders.
+---`);
+    } else if (activeOrders.length > 0) {
+      const activeListText = activeOrders.map(o => {
+        return `• Order ID: #${o.orderId} | Canteen: ${o.canteenName} | Status: ${o.status} | Payment: ${o.paymentStatus} | Token: #${o.tokenNumber} | Items: ${o.itemsSummary} | Total: ₹${o.totalAmount} | Placed: ${o.orderDate}`;
+      }).join('\n');
 
-    contextParts.push(`\nACTIVE ORDERS FOR THIS STUDENT (${activeOrders.length} active order${activeOrders.length > 1 ? 's' : ''} found in database):
+      contextParts.push(`\nACTIVE ORDERS FOR THIS STUDENT (${activeOrders.length} active):
 ${activeListText}
-
-TRACKING RULE:
-- The student HAS active orders in the database.
-- State clearly: "${activeOrders[0].statusExplanation}"
-- Mention order ID #${activeOrders[0].orderId}, canteen ${activeOrders[0].canteenName}, and items: ${activeOrders[0].itemsSummary}.
-- Never say there are no active orders when active orders are listed above!
 ---`);
-  } else {
-    contextParts.push(`\nACTIVE ORDERS FOR THIS STUDENT:
-None. Student currently has no pending, waiting, or preparing orders in the database.
+    } else {
+      contextParts.push(`\nACTIVE ORDERS FOR THIS STUDENT:
+None currently in progress.
 ---`);
+    }
   }
 
-  if (pastDbOrders && pastDbOrders.length > 0) {
-    const pastListText = pastDbOrders.map(o => {
-      const itemsSummary = (o.items || []).map(i => `${i.name} x${i.quantity}`).join(', ');
-      return `• Order ID: #${o.orderId} - Status: ${o.status} | Total: ₹${o.totalAmount} (${itemsSummary})`;
-    }).join('\n');
-    contextParts.push(`\nRECENT COMPLETED ORDERS:
-${pastListText}
+  if (currentCart && Array.isArray(currentCart.items) && currentCart.items.length > 0) {
+    const cartCanteen = canteenNameMap[currentCart.canteenId] || currentCart.canteenId || 'Selected Canteen';
+    const cartItemsStr = currentCart.items.map(i => `${i.name} x${i.quantity} (₹${i.price})`).join(', ');
+    contextParts.push(`\nCURRENT CART (${cartCanteen}):
+- Items: ${cartItemsStr}
+- Items Subtotal: ₹${currentCart.subtotal || 0}
 ---`);
   }
 
   if (allCanteens && allCanteens.length > 0) {
     const canteensList = allCanteens.map(c => {
-      const status = c.isOpen ? 'OPEN' : `CLOSED (${c.closeReason || 'Closed'})`;
+      const status = c.isOpen !== false ? 'OPEN' : `CLOSED (${c.closeReason || 'Closed'})`;
       return `• ${c.name} (ID: ${c.id}) - ${status} | Location: ${c.location || c.block || 'Campus'}`;
     }).join('\n');
     contextParts.push(`\nAVAILABLE CANTEENS:
@@ -390,123 +408,16 @@ ${canteensList}
 ---`);
   }
 
-  if (isFoodRelated || (!isOrderRelated && !isGreeting && normalizedQuery.length < 30)) {
-    let maxBudget = null;
-    const budgetMatch = normalizedQuery.match(/(?:under|below|less than|within)\s*(?:₹|rs\.?|inr)?\s*(\d+)/i) ||
-                        normalizedQuery.match(/(?:₹|rs\.?|inr)\s*(\d+)/i);
-    if (budgetMatch) {
-      maxBudget = parseInt(budgetMatch[1], 10);
-    }
-
-    let matchingItems = [];
-    if (!maxBudget && !selectedCanteenId && !normalizedQuery.includes('veg')) {
-      matchingItems = await getCachedPopularItems();
-    } else {
-      const itemFilter = { available: true };
-      if (selectedCanteenId) itemFilter.canteenId = selectedCanteenId;
-      if (maxBudget && !isNaN(maxBudget)) itemFilter.price = { $lte: maxBudget };
-      if (normalizedQuery.includes('veg') && !normalizedQuery.includes('non-veg')) {
-        itemFilter.$or = [
-          { category: { $regex: /veg/i } },
-          { name: { $regex: /veg|paneer|dal|roti|chole|paratha|sandwich/i } },
-        ];
-      }
-      matchingItems = await Item.find(itemFilter)
-        .sort({ rating: -1, price: 1 })
-        .limit(8)
-        .lean();
-    }
-
-    if (matchingItems.length > 0) {
-      const canteenNameMap = {};
-      allCanteens.forEach(c => { canteenNameMap[c.id] = c.name; });
-
-      recommendedItems = matchingItems.slice(0, 4).map(item => ({
-        id: item.id,
-        canteenId: item.canteenId,
-        canteenName: canteenNameMap[item.canteenId] || item.canteenId,
-        name: item.name,
-        price: item.price,
-        category: item.category,
-        imageUrl: item.imageUrl || '',
-        prepTime: item.preparationTime || `${item.prepMinutes || 7} mins`,
-        rating: item.rating || 4.5,
-        available: item.available,
-      }));
-
-      const itemsSummary = recommendedItems.map(i => {
-        return `• ${i.name} - ₹${i.price} at ${i.canteenName} (Category: ${i.category}, Rating: ${i.rating}★, Prep: ${i.prepTime})`;
-      }).join('\n');
-
-      contextParts.push(`\nMATCHING MENU ITEMS FROM DATABASE:
-${itemsSummary}
----`);
-    }
-
-    const dishMatch = normalizedQuery.match(/(?:are|is|do you have|can i get|have you got|got any|any|price of|cost of|order)\s+([a-z0-9\s'-]+?)(?:\s+available|\s+today|\s+on the menu|\s+in canteen|\s+now|\?|$)/i) ||
-                      normalizedQuery.match(/^([a-z0-9\s'-]+?)\s+(?:available|price|cost)\??$/i);
-    if (dishMatch) {
-      const candidateDish = dishMatch[1].replace(/^(there|the|a|an)\s+/i, '').trim();
-      if (candidateDish && !['food', 'items', 'dishes', 'anything', 'something', 'order', 'orders', 'menu'].includes(candidateDish.toLowerCase())) {
-        const dishEscaped = String(candidateDish).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const foundItem = await Item.findOne({ name: new RegExp(dishEscaped, 'i') }).lean();
-        if (foundItem) {
-          const c = (allCanteens || []).find(can => can.id === foundItem.canteenId);
-          const cName = c ? c.name : foundItem.canteenId;
-          const isAvail = foundItem.available !== false;
-          contextParts.push(`\nSPECIFIC DISH INQUIRY ("${candidateDish}"):
-- Item: ${foundItem.name}
-- Price: ₹${foundItem.price}
-- Canteen: ${cName}
-- Status: ${isAvail ? 'AVAILABLE' : 'CURRENTLY SOLD OUT / UNAVAILABLE'}
-- Rating: ${foundItem.rating || 4.5}⭐
-- Note: Answer the student's question accurately about ${foundItem.name}. It is ${isAvail ? 'available' : 'sold out'} at ${cName} for ₹${foundItem.price}.`);
-        } else {
-          contextParts.push(`\nSPECIFIC DISH INQUIRY ("${candidateDish}"):
-- Result: "${candidateDish}" is NOT offered on any campus canteen menu.
-- Note: State clearly that "${candidateDish}" is not currently offered on any campus canteen menu. Suggest real available options from the menu instead of hallucinating.`);
-        }
-      }
-    }
-
-    if (normalizedQuery.includes('favourite') || normalizedQuery.includes('favorite')) {
-      const favIds = student?.favorites || [];
-      if (favIds.length > 0) {
-        const favDbItems = await Item.find({ id: { $in: favIds } }).lean();
-        if (favDbItems.length > 0) {
-          const canteenMap = new Map((allCanteens || []).map(c => [c.id, c.name]));
-          const favText = favDbItems.map(it => `• ${it.name} - ₹${it.price} at ${canteenMap.get(it.canteenId) || it.canteenId} (${it.available !== false ? 'Available' : 'Sold Out'})`).join('\n');
-          contextParts.push(`\nSTUDENT'S SAVED FAVOURITE DISHES:
-${favText}`);
-        }
-      } else {
-        contextParts.push(`\nSTUDENT'S SAVED FAVOURITE DISHES:
-None saved yet. Inform the student they can tap the heart icon on any food item to save it to their favourites.`);
-      }
-    }
-
-    if (normalizedQuery.includes('recently') || normalizedQuery.includes('recent order') || normalizedQuery.includes('what did i order') || normalizedQuery.includes('order history')) {
-      if (!contextParts.some(p => p.includes('STUDENT\'S RECENT ORDERS') || p.includes('RECENT COMPLETED ORDERS'))) {
-        if (uniqueIdentities.length > 0) {
-          const past = await Order.find({ studentId: { $in: uniqueIdentities } }).sort({ createdAt: -1 }).limit(5).lean();
-          if (past.length > 0) {
-            const pastText = past.map(o => `• Order #${o.orderId} at ${o.pickupCanteenName || o.canteenId}: ${(o.items || []).map(i => `${i.name} x${i.quantity}`).join(', ')} — ₹${o.totalAmount} (${o.status})`).join('\n');
-            contextParts.push(`\nSTUDENT'S RECENT ORDERS:
-${pastText}`);
-          } else {
-            contextParts.push(`\nSTUDENT'S RECENT ORDERS:
-No previous orders found in database.`);
-          }
-        }
-      }
-    }
-  }
-
   return {
+    intent,
+    orderQueryError,
     contextText: contextParts.join('\n'),
     recommendedItems,
     activeOrders,
     trackedOrder,
+    allCanteens,
+    orderingContext,
+    studentMemory,
     greetingData: {
       isGreeting,
       timeGreeting,

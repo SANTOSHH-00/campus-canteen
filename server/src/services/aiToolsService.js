@@ -16,6 +16,7 @@ const Item = require('../models/Item');
 const User = require('../models/User');
 const Review = require('../models/Review');
 const Cart = require('../models/Cart');
+const aiMemoryService = require('./aiMemoryService');
 
 // Terminal order statuses (Orders in these statuses are completed/finalized and no longer active)
 const TERMINAL_STATUSES = [
@@ -169,7 +170,7 @@ const TOOL_DECLARATIONS = [
   },
   {
     name: 'get_recent_orders',
-    description: "Retrieve the authenticated student's recent past food orders and order history from MongoDB.",
+    description: "Retrieve the authenticated student's recent past food orders, total order count, and order history from MongoDB. Supports filtering by today or yesterday.",
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -177,29 +178,167 @@ const TOOL_DECLARATIONS = [
           type: 'NUMBER',
           description: 'Maximum past orders to return (1-10, default 5).',
         },
+        dateFilter: {
+          type: 'STRING',
+          description: 'Optional date filter: "today", "yesterday", or "all" (default "all").',
+        },
+      },
+    },
+  },
+  {
+    name: 'get_food_item_details',
+    description: 'Retrieve full details for a specific food item by itemId or dishName, including description, ingredients, customization options, addons, price, prep time, and availability.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        itemId: {
+          type: 'STRING',
+          description: 'The food item ID or dish name to inspect.',
+        },
+      },
+      required: ['itemId'],
+    },
+  },
+  {
+    name: 'get_user_preferences',
+    description: "Retrieve the authenticated student's remembered preferences (dietary, spice level, disliked items, preferred canteen) and real ordering habits.",
+    parameters: {
+      type: 'OBJECT',
+      properties: {},
+    },
+  },
+  {
+    name: 'save_user_preference',
+    description: "Save or update an explicit food preference shared by the authenticated student (e.g., vegetarian, no spicy food, disliked ingredient, preferred canteen).",
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        dietary: {
+          type: 'STRING',
+          description: 'Optional dietary preference: "veg", "non-veg", "eggetarian".',
+        },
+        spiceLevel: {
+          type: 'STRING',
+          description: 'Optional spice preference: "no-spicy", "mild", "medium", "spicy".',
+        },
+        dislikedItem: {
+          type: 'STRING',
+          description: 'Optional food or ingredient the student dislikes or avoids.',
+        },
+        note: {
+          type: 'STRING',
+          description: 'Optional concise preference note (never store passwords, OTPs, or payment details).',
+        },
+      },
+    },
+  },
+  {
+    name: 'get_user_profile',
+    description: "Retrieve the authenticated student's profile details (name, email, registration number, department, course).",
+    parameters: {
+      type: 'OBJECT',
+      properties: {},
+    },
+  },
+  {
+    name: 'get_available_canteens',
+    description: 'Retrieve all campus canteens with their live open/closed status, timings, block location, packaging charge, and tax rate.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {},
+    },
+  },
+  {
+    name: 'get_popular_items',
+    description: 'Retrieve genuinely popular food items computed from actual QuickBite order history and recent trends. Never invents items if order data is insufficient.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        canteenId: {
+          type: 'STRING',
+          description: 'Optional canteen ID to filter popularity (e.g. "canteen_33", "canteen_34").',
+        },
+        period: {
+          type: 'STRING',
+          description: 'Time period for popularity: "today", "week", or "all" (default "today").',
+        },
+        limit: {
+          type: 'NUMBER',
+          description: 'Maximum items to return (default 6).',
+        },
+      },
+    },
+  },
+  {
+    name: 'get_personalized_recommendations',
+    description: 'Generate personalized food recommendations using the student\'s memory/preferences, order history, favourites, time of day, budget, and live menu availability.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        canteenId: {
+          type: 'STRING',
+          description: 'Optional canteen ID to filter recommendations.',
+        },
+        maxPrice: {
+          type: 'NUMBER',
+          description: 'Optional maximum price budget in Rupees (e.g. 50, 100).',
+        },
+        dietary: {
+          type: 'STRING',
+          description: 'Optional dietary filter (e.g. "veg", "non-veg").',
+        },
+        excludePrevious: {
+          type: 'BOOLEAN',
+          description: 'Set true when student asks to "suggest something new" so previously ordered dishes are deprioritized.',
+        },
+        mood: {
+          type: 'STRING',
+          description: 'Optional craving or meal context (e.g. "breakfast", "snack", "spicy", "sweet", "quick", "healthy").',
+        },
       },
     },
   },
   {
     name: 'manage_cart',
-    description: "Safely perform actions on the authenticated student's cart (add dish, remove dish, clear cart). Uses authoritative MongoDB prices to prevent price hallucination.",
+    description: "Safely perform actions on the authenticated student's cart (add dish, update quantity, remove dish, clear cart). Uses authoritative MongoDB prices and checks live availability.",
     parameters: {
       type: 'OBJECT',
       properties: {
         action: {
           type: 'STRING',
-          description: 'The cart operation: "add", "remove", or "clear".',
+          description: 'The cart operation: "add", "update", "remove", or "clear".',
         },
         dishNameOrId: {
           type: 'STRING',
-          description: 'Name or ID of the food item to add or remove (e.g. "Masala Dosa", "item_123").',
+          description: 'Name or ID of the food item to add, update, or remove (e.g. "Masala Maggi", "item_123").',
         },
         quantity: {
           type: 'NUMBER',
-          description: 'Quantity to add or remove (default 1).',
+          description: 'Quantity to add or set (default 1). For "update", sets the exact quantity (0 removes it).',
+        },
+        canteenId: {
+          type: 'STRING',
+          description: 'Optional canteen ID to disambiguate items with similar names.',
         },
       },
       required: ['action'],
+    },
+  },
+  {
+    name: 'initiate_checkout',
+    description: 'Validate the current cart against live menu availability and canteen status, compute authoritative subtotal, packaging charge, GST tax, and total, and prepare an interactive Order Summary card for user confirmation. Never creates an order before confirmation.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        fulfillmentType: {
+          type: 'STRING',
+          description: 'Order fulfillment type: "TAKEAWAY" or "DINE_IN" (default "TAKEAWAY").',
+        },
+        pickupTime: {
+          type: 'STRING',
+          description: 'Optional pickup time preference (e.g. "ASAP", "1:30 PM").',
+        },
+      },
     },
   },
 ];
@@ -369,6 +508,15 @@ function buildOrderTimeline(order) {
   };
 }
 
+function addIdentityVariants(set, val) {
+  if (!val) return;
+  const s = String(val).trim();
+  if (!s || s === 'guest_student' || s === 'student_guest') return;
+  set.add(s);
+  set.add(s.toLowerCase());
+  set.add(s.toUpperCase());
+}
+
 /**
  * Resolves all identifier aliases for a student to ensure complete query coverage
  */
@@ -376,34 +524,49 @@ async function resolveStudentIdentities(authenticatedStudent) {
   const identities = new Set();
   if (!authenticatedStudent) return [];
 
-  if (authenticatedStudent.studentId) identities.add(String(authenticatedStudent.studentId));
-  if (authenticatedStudent.studentEmail) {
-    identities.add(String(authenticatedStudent.studentEmail).toLowerCase().trim());
-    identities.add(String(authenticatedStudent.studentEmail).trim());
-  }
-  if (authenticatedStudent.registrationNumber) identities.add(String(authenticatedStudent.registrationNumber).trim());
+  addIdentityVariants(identities, authenticatedStudent.studentId);
+  addIdentityVariants(identities, authenticatedStudent.studentEmail);
+  addIdentityVariants(identities, authenticatedStudent.registrationNumber);
 
   try {
-    const userDoc = await User.findOne({
-      $or: [
-        { uid: authenticatedStudent.studentId },
-        { email: (authenticatedStudent.studentEmail || '').toLowerCase().trim() },
-      ].filter(Boolean),
-    }).lean();
+    const orConditions = [];
+    if (authenticatedStudent.studentId) {
+      const sid = String(authenticatedStudent.studentId).trim();
+      orConditions.push({ uid: sid });
+      orConditions.push({ registrationNumber: sid });
+      orConditions.push({ registrationNumber: new RegExp('^' + escapeRegex(sid) + '$', 'i') });
+      orConditions.push({ email: sid.toLowerCase() });
+    }
+    if (authenticatedStudent.studentEmail) {
+      orConditions.push({ email: String(authenticatedStudent.studentEmail).toLowerCase().trim() });
+    }
+    if (authenticatedStudent.registrationNumber) {
+      const reg = String(authenticatedStudent.registrationNumber).trim();
+      orConditions.push({ registrationNumber: reg });
+      orConditions.push({ registrationNumber: new RegExp('^' + escapeRegex(reg) + '$', 'i') });
+    }
+
+    const userDoc = orConditions.length > 0 ? await User.findOne({ $or: orConditions }).lean() : null;
 
     if (userDoc) {
-      if (userDoc.uid) identities.add(String(userDoc.uid));
-      if (userDoc.email) {
-        identities.add(String(userDoc.email).toLowerCase().trim());
-        identities.add(String(userDoc.email).trim());
-      }
-      if (userDoc.registrationNumber) identities.add(String(userDoc.registrationNumber).trim());
+      addIdentityVariants(identities, userDoc.uid);
+      addIdentityVariants(identities, userDoc.email);
+      addIdentityVariants(identities, userDoc.registrationNumber);
       if (userDoc._id) identities.add(String(userDoc._id));
     }
   } catch (err) {
   }
 
   return Array.from(identities).filter(Boolean);
+}
+
+function buildOrderOwnershipFilter(identities) {
+  return {
+    $or: [
+      { studentId: { $in: identities } },
+      { studentRollNumber: { $in: identities } },
+    ],
+  };
 }
 
 // TOOL IMPLEMENTATIONS
@@ -427,6 +590,7 @@ async function executeGetOrderStatusSummary(args = {}, authenticatedStudent = {}
 
   const identities = await resolveStudentIdentities(authenticatedStudent);
   if (identities.length === 0) {
+    console.info(`[AiToolsService] get_order_status_summary: student=${authenticatedStudent.studentId}, identities=0, status=NO_IDENTITIES`);
     return {
       success: true,
       authenticated: true,
@@ -437,28 +601,75 @@ async function executeGetOrderStatusSummary(args = {}, authenticatedStudent = {}
     };
   }
 
-  const activeOrders = await Order.find({
-    studentId: { $in: identities },
-    status: { $nin: TERMINAL_STATUSES },
-  })
-    .sort({ createdAt: -1, orderPlacedAt: -1 })
-    .limit(10)
-    .lean();
+  let activeOrders = [];
+  let allCanteens = [];
+  try {
+    [activeOrders, allCanteens] = await Promise.all([
+      Order.find({
+        ...buildOrderOwnershipFilter(identities),
+        status: { $nin: TERMINAL_STATUSES },
+      })
+        .sort({ createdAt: -1, orderPlacedAt: -1 })
+        .limit(10)
+        .lean(),
+      Canteen.find({}).lean().catch(() => []),
+    ]);
+  } catch (err) {
+    console.error(`[AiToolsService] get_order_status_summary DB error for student=${authenticatedStudent.studentId}: ${err.message}`);
+    return {
+      success: false,
+      dbError: true,
+      serviceUnavailable: true,
+      error: 'Order tracking service is temporarily unavailable due to a database error. Please try again shortly.',
+    };
+  }
+  const canteenNameMap = new Map((allCanteens || []).map(c => [c.id, c.name]));
+  console.info(`[AiToolsService] get_order_status_summary: student=${authenticatedStudent.studentId}, identities=${identities.length}, activeCount=${activeOrders.length}`);
 
   if (activeOrders.length === 0) {
+    const pastOrders = await Order.find(buildOrderOwnershipFilter(identities))
+      .sort({ createdAt: -1, orderPlacedAt: -1 })
+      .limit(3)
+      .lean()
+      .catch(() => []);
+    const latest = pastOrders[0];
+    const latestCanteen = latest
+      ? (latest.pickupCanteenName || canteenNameMap.get(latest.canteenId) || latest.canteenId)
+      : '';
+    const latestItems = latest
+      ? (latest.items || []).map(it => `${it.name} x${it.quantity || 1}`).join(', ')
+      : '';
+    const latestDate = latest
+      ? (latest.orderPlacedAtLocal || [latest.orderDate, latest.orderTime].filter(Boolean).join(', ') || '')
+      : '';
     return {
       success: true,
       authenticated: true,
       scenario: 'NO_ACTIVE_ORDERS',
       count: 0,
+      hasPastOrders: pastOrders.length > 0,
+      latestPastOrder: latest ? {
+        orderId: latest.orderId,
+        tokenNumber: latest.tokenNumber || (latest.orderId ? latest.orderId.slice(-3) : ''),
+        canteenName: latestCanteen,
+        status: latest.status,
+        totalAmount: latest.totalAmount,
+        orderDate: latestDate,
+        itemsSummary: latestItems,
+      } : null,
       orders: [],
-      message: "You currently have no active orders. Feel free to browse the canteen menu to place an order!",
+      message: latest
+        ? `You don't have any active orders in progress right now. Your latest order (#${latest.orderId}${latestItems ? `, ${latestItems}` : ''} from ${latestCanteen}) is marked as ${latest.status}${latestDate ? ` (${latestDate})` : ''}.`
+        : "You don't have any active orders at the moment. Would you like me to recommend popular dishes or check what's cooking at your canteen?",
     };
   }
 
   if (activeOrders.length === 1) {
     const o = activeOrders[0];
     const token = o.tokenNumber || (o.orderId ? o.orderId.slice(-3) : '---');
+    const cName = o.pickupCanteenName || canteenNameMap.get(o.canteenId) || o.canteenId;
+    const oDate = o.orderPlacedAtLocal || [o.orderDate, o.orderTime].filter(Boolean).join(', ') || (o.createdAt ? new Date(o.createdAt).toLocaleString('en-IN') : 'Today');
+    const itemsList = (o.items || []).map(it => `${it.name} x${it.quantity || 1}`);
     return {
       success: true,
       authenticated: true,
@@ -467,17 +678,25 @@ async function executeGetOrderStatusSummary(args = {}, authenticatedStudent = {}
       order: {
         orderId: o.orderId,
         tokenNumber: token,
-        canteenName: o.pickupCanteenName || o.canteenId,
+        canteenName: cName,
         canteenId: o.canteenId,
         status: o.status,
         statusExplanation: getStatusExplanation(o.status, o.orderId, token),
         totalAmount: o.totalAmount,
         totalFormatted: `₹${o.totalAmount}`,
-        paymentStatus: o.paymentStatus || 'PAID',
-        items: (o.items || []).map(it => `${it.name} x${it.quantity || 1}`),
+        paymentStatus: o.paymentStatus || 'PENDING',
+        orderDate: oDate,
+        itemsSummary: itemsList.join(', '),
+        items: (o.items || []).map(it => ({
+          itemId: it.itemId || '',
+          name: it.name,
+          quantity: it.quantity || 1,
+          price: it.price || 0,
+        })),
         itemCount: (o.items || []).reduce((acc, it) => acc + (it.quantity || 1), 0),
         customerPickupTime: o.customerPickupTime || 'ASAP',
-        estimatedReadyTime: o.estimatedReadyTime || 'In preparation',
+        estimatedReadyTime: o.estimatedReadyTime || (o.estimatedPrepMinutes ? `${o.estimatedPrepMinutes} mins` : 'In preparation'),
+        estimatedPrepMinutes: o.estimatedPrepMinutes || null,
         pickupLocation: o.pickupLocation || o.pickupCounter || 'Counter 1',
         timeline: buildOrderTimeline(o),
       },
@@ -489,22 +708,35 @@ async function executeGetOrderStatusSummary(args = {}, authenticatedStudent = {}
     authenticated: true,
     scenario: 'MULTIPLE_ACTIVE_ORDERS',
     count: activeOrders.length,
-    message: `You have ${activeOrders.length} active orders currently in progress. Present a brief summary of each order and ask the student which one they would like to track in detail.`,
+    message: `You currently have ${activeOrders.length} active orders. Which one would you like to track?`,
     orders: activeOrders.map((o, idx) => {
       const token = o.tokenNumber || (o.orderId ? o.orderId.slice(-3) : '---');
+      const cName = o.pickupCanteenName || canteenNameMap.get(o.canteenId) || o.canteenId;
+      const oDate = o.orderPlacedAtLocal || [o.orderDate, o.orderTime].filter(Boolean).join(', ') || (o.createdAt ? new Date(o.createdAt).toLocaleString('en-IN') : 'Today');
+      const itemsList = (o.items || []).map(it => `${it.name} x${it.quantity || 1}`);
       return {
         orderIndex: idx + 1,
         orderId: o.orderId,
         tokenNumber: token,
-        canteenName: o.pickupCanteenName || o.canteenId,
+        canteenName: cName,
         canteenId: o.canteenId,
         status: o.status,
         statusExplanation: getStatusExplanation(o.status, o.orderId, token),
+        paymentStatus: o.paymentStatus || 'PENDING',
         totalAmount: o.totalAmount,
         totalFormatted: `₹${o.totalAmount}`,
-        items: (o.items || []).map(it => `${it.name} x${it.quantity || 1}`),
+        orderDate: oDate,
+        itemsSummary: itemsList.join(', '),
+        items: (o.items || []).map(it => ({
+          itemId: it.itemId || '',
+          name: it.name,
+          quantity: it.quantity || 1,
+          price: it.price || 0,
+        })),
         customerPickupTime: o.customerPickupTime || 'ASAP',
-        estimatedReadyTime: o.estimatedReadyTime || 'In preparation',
+        estimatedReadyTime: o.estimatedReadyTime || (o.estimatedPrepMinutes ? `${o.estimatedPrepMinutes} mins` : 'In preparation'),
+        estimatedPrepMinutes: o.estimatedPrepMinutes || null,
+        pickupLocation: o.pickupLocation || o.pickupCounter || 'Counter 1',
       };
     }),
   };
@@ -527,7 +759,7 @@ async function executeGetMyOrders(args = {}, authenticatedStudent = {}) {
     return { success: true, count: 0, orders: [], message: 'No orders found.' };
   }
 
-  const query = { studentId: { $in: identities } };
+  const query = { ...buildOrderOwnershipFilter(identities) };
 
   if (args.activeOnly === true) {
     query.status = { $nin: TERMINAL_STATUSES };
@@ -535,10 +767,22 @@ async function executeGetMyOrders(args = {}, authenticatedStudent = {}) {
 
   const limit = Math.min(Math.max(parseInt(args.limit, 10) || 5, 1), 10);
 
-  const orders = await Order.find(query)
-    .sort({ createdAt: -1, orderPlacedAt: -1 })
-    .limit(limit)
-    .lean();
+  let orders = [];
+  try {
+    orders = await Order.find(query)
+      .sort({ createdAt: -1, orderPlacedAt: -1 })
+      .limit(limit)
+      .lean();
+  } catch (err) {
+    console.error(`[AiToolsService] get_my_orders DB error for student=${authenticatedStudent.studentId}: ${err.message}`);
+    return {
+      success: false,
+      dbError: true,
+      serviceUnavailable: true,
+      error: 'Unable to retrieve your orders right now due to a service error. Please try again shortly.',
+    };
+  }
+  console.info(`[AiToolsService] get_my_orders: student=${authenticatedStudent.studentId}, activeOnly=${Boolean(args.activeOnly)}, count=${orders.length}`);
 
   return {
     success: true,
@@ -591,14 +835,26 @@ async function executeGetOrderTracking(args = {}, authenticatedStudent = {}) {
     };
   }
 
-  const order = await Order.findOne({
-    $or: [
-      { orderId: orderId },
-      { orderId: orderId.toUpperCase() },
-      { orderId: new RegExp('^' + escapeRegex(orderId) + '$', 'i') },
-      { tokenNumber: orderId },
-    ],
-  }).lean();
+  let order = null;
+  try {
+    order = await Order.findOne({
+      $or: [
+        { orderId: orderId },
+        { orderId: orderId.toUpperCase() },
+        { orderId: new RegExp('^' + escapeRegex(orderId) + '$', 'i') },
+        { tokenNumber: orderId },
+      ],
+    }).lean();
+  } catch (err) {
+    console.error(`[AiToolsService] get_order_tracking DB error for orderId=${orderId}: ${err.message}`);
+    return {
+      success: false,
+      dbError: true,
+      serviceUnavailable: true,
+      error: 'Order tracking service is temporarily unavailable. Please try again shortly.',
+    };
+  }
+  console.info(`[AiToolsService] get_order_tracking: student=${authenticatedStudent.studentId}, orderId=${orderId}, found=${Boolean(order)}`);
 
   if (!order) {
     return {
@@ -609,7 +865,10 @@ async function executeGetOrderTracking(args = {}, authenticatedStudent = {}) {
   }
 
   const identities = await resolveStudentIdentities(authenticatedStudent);
-  const isOwner = identities.some(id => String(id).toLowerCase() === String(order.studentId).toLowerCase());
+  const isOwner = identities.some(id =>
+    String(id).toLowerCase() === String(order.studentId || '').toLowerCase() ||
+    (order.studentRollNumber && String(id).toLowerCase() === String(order.studentRollNumber).toLowerCase())
+  );
 
   if (!isOwner) {
     return {
@@ -690,7 +949,7 @@ async function executeGetMenuItems(args = {}, requestContext = {}) {
   }
 
   const items = await Item.find(queryFilter)
-    .select('id name description price category available stock preparationTime prepMinutes rating reviewCount ingredients isCustom')
+    .select('id name description price category available stock preparationTime prepMinutes rating reviewCount ingredients isCustom imageUrl isVeg')
     .sort({ rating: -1, orderCount: -1 })
     .limit(25)
     .lean();
@@ -703,17 +962,22 @@ async function executeGetMenuItems(args = {}, requestContext = {}) {
     totalFound: items.length,
     items: items.map(item => ({
       itemId: item.id,
+      id: item.id,
+      canteenId,
+      canteenName,
       name: item.name,
       description: item.description || '',
       price: item.price,
       priceFormatted: `₹${item.price}`,
       category: item.category,
-      available: item.available,
+      imageUrl: item.imageUrl || '',
+      available: item.available !== false,
       stock: item.stock,
       prepTime: item.preparationTime || `${item.prepMinutes || 7} min`,
       rating: item.rating || 4.5,
       reviewCount: item.reviewCount || 0,
       ingredients: item.ingredients || [],
+      isVeg: item.isVeg !== false,
     })),
   };
 }
@@ -756,6 +1020,105 @@ async function executeGetCanteenDetails(args = {}, requestContext = {}) {
   };
 }
 
+async function computeCartBreakdown(rawItems = [], canteenId = '', fulfillmentType = 'TAKEAWAY') {
+  if (!rawItems || rawItems.length === 0) {
+    return {
+      isEmpty: true,
+      canteenId: '',
+      canteenName: '',
+      isCanteenOpen: true,
+      itemCount: 0,
+      items: [],
+      itemsSubtotal: 0,
+      packagingCharge: 0,
+      taxAmount: 0,
+      totalAmount: 0,
+      fulfillmentType: String(fulfillmentType || 'TAKEAWAY').toUpperCase() === 'DINE_IN' ? 'DINE_IN' : 'TAKEAWAY',
+      unavailableItems: [],
+    };
+  }
+
+  const itemIds = rawItems.map(it => it.itemId || it.id).filter(Boolean);
+  const dbItems = await Item.find({ id: { $in: itemIds } }).lean();
+  const dbItemMap = new Map(dbItems.map(d => [d.id, d]));
+
+  let resolvedCanteenId = canteenId || '';
+  let verifiedSubtotal = 0;
+  const verifiedItems = [];
+  const unavailableItems = [];
+
+  for (const item of rawItems) {
+    const itemId = item.itemId || item.id;
+    const dbItem = dbItemMap.get(itemId);
+    if (!dbItem) continue;
+
+    if (!resolvedCanteenId && dbItem.canteenId) {
+      resolvedCanteenId = dbItem.canteenId;
+    }
+
+    const quantity = Math.max(parseInt(item.quantity, 10) || 1, 1);
+    const isAvail = dbItem.available !== false && (typeof dbItem.stock !== 'number' || dbItem.stock === 0 || dbItem.stock >= quantity);
+    if (!isAvail) {
+      unavailableItems.push(dbItem.name);
+    }
+
+    const verifiedPrice = dbItem.price;
+    const subtotal = verifiedPrice * quantity;
+    verifiedSubtotal += subtotal;
+
+    verifiedItems.push({
+      itemId: dbItem.id,
+      id: dbItem.id,
+      name: dbItem.name,
+      price: verifiedPrice,
+      priceFormatted: `₹${verifiedPrice}`,
+      quantity,
+      subtotal,
+      subtotalFormatted: `₹${subtotal}`,
+      imageUrl: dbItem.imageUrl || '',
+      available: dbItem.available !== false,
+      prepTime: dbItem.preparationTime || `${dbItem.prepMinutes || 7} min`,
+      canteenId: dbItem.canteenId,
+    });
+  }
+
+  let canteenName = resolvedCanteenId;
+  let isCanteenOpen = true;
+  let canteen = null;
+  if (resolvedCanteenId) {
+    canteen = await Canteen.findOne({ id: resolvedCanteenId }).lean();
+    if (canteen) {
+      canteenName = canteen.name;
+      isCanteenOpen = canteen.isOpen !== false;
+    }
+  }
+
+  const normalizedFulfillment = String(fulfillmentType || 'TAKEAWAY').toUpperCase() === 'DINE_IN' ? 'DINE_IN' : 'TAKEAWAY';
+  const packagingCharge = (verifiedItems.length > 0 && normalizedFulfillment === 'TAKEAWAY')
+    ? (canteen && typeof canteen.packagingCharge === 'number' ? canteen.packagingCharge : 10)
+    : 0;
+  const taxRate = canteen && typeof canteen.taxRate === 'number' ? canteen.taxRate : 0.05;
+  const taxAmount = verifiedItems.length > 0 ? Math.round(verifiedSubtotal * taxRate) : 0;
+  const totalAmount = verifiedSubtotal + packagingCharge + taxAmount;
+
+  return {
+    isEmpty: verifiedItems.length === 0,
+    canteenId: resolvedCanteenId,
+    canteenName,
+    isCanteenOpen,
+    fulfillmentType: normalizedFulfillment,
+    itemCount: verifiedItems.reduce((acc, it) => acc + it.quantity, 0),
+    items: verifiedItems,
+    itemsSubtotal: verifiedSubtotal,
+    subtotal: verifiedSubtotal,
+    packagingCharge,
+    taxAmount,
+    totalAmount,
+    totalFormatted: `₹${totalAmount}`,
+    unavailableItems,
+  };
+}
+
 /**
  * Tool: get_cart_details
  */
@@ -769,13 +1132,12 @@ async function executeGetCartDetails(args = {}, authenticatedStudent = {}, reque
   }
 
   const identities = await resolveStudentIdentities(authenticatedStudent);
-
-  let cartDoc = await Cart.findOne({ studentId: { $in: identities } }).lean();
+  const cartDoc = await Cart.findOne({ studentId: { $in: identities } }).lean();
 
   let rawItems = cartDoc?.items;
   let canteenId = cartDoc?.canteenId || requestContext.selectedCanteenId || '';
 
-  if ((!rawItems || rawItems.length === 0) && requestContext.cartItems && Array.isArray(requestContext.cartItems)) {
+  if ((!rawItems || rawItems.length === 0) && requestContext.cartItems && Array.isArray(requestContext.cartItems) && requestContext.cartItems.length > 0) {
     rawItems = requestContext.cartItems;
     if (!canteenId && requestContext.cartCanteenId) {
       canteenId = requestContext.cartCanteenId;
@@ -787,63 +1149,20 @@ async function executeGetCartDetails(args = {}, authenticatedStudent = {}, reque
       success: true,
       isEmpty: true,
       itemCount: 0,
+      itemsSubtotal: 0,
+      packagingCharge: 0,
+      taxAmount: 0,
       totalAmount: 0,
       totalFormatted: '₹0',
+      items: [],
       message: 'Your cart is currently empty. Explore the canteen menu to add delicious items!',
     };
   }
 
-  const itemIds = rawItems.map(it => it.itemId || it.id).filter(Boolean);
-  const dbItems = await Item.find({ id: { $in: itemIds } }).lean();
-  const dbItemMap = new Map(dbItems.map(d => [d.id, d]));
-
-  let verifiedSubtotal = 0;
-  const verifiedItems = [];
-
-  for (const item of rawItems) {
-    const itemId = item.itemId || item.id;
-    const dbItem = dbItemMap.get(itemId);
-    if (!dbItem) continue;
-
-    const quantity = Math.max(parseInt(item.quantity, 10) || 1, 1);
-    const verifiedPrice = dbItem.price;
-    const subtotal = verifiedPrice * quantity;
-    verifiedSubtotal += subtotal;
-
-    verifiedItems.push({
-      itemId: dbItem.id,
-      name: dbItem.name,
-      price: verifiedPrice,
-      priceFormatted: `₹${verifiedPrice}`,
-      quantity,
-      subtotal,
-      subtotalFormatted: `₹${subtotal}`,
-      available: dbItem.available,
-      prepTime: dbItem.preparationTime || `${dbItem.prepMinutes || 7} min`,
-    });
-  }
-
-  let canteenName = canteenId;
-  let isCanteenOpen = true;
-  if (canteenId) {
-    const canteen = await Canteen.findOne({ id: canteenId }).lean();
-    if (canteen) {
-      canteenName = canteen.name;
-      isCanteenOpen = canteen.isOpen;
-    }
-  }
-
+  const breakdown = await computeCartBreakdown(rawItems, canteenId, args.fulfillmentType || 'TAKEAWAY');
   return {
     success: true,
-    isEmpty: verifiedItems.length === 0,
-    canteenId,
-    canteenName,
-    isCanteenOpen,
-    itemCount: verifiedItems.reduce((acc, it) => acc + it.quantity, 0),
-    items: verifiedItems,
-    subtotal: verifiedSubtotal,
-    totalAmount: verifiedSubtotal,
-    totalFormatted: `₹${verifiedSubtotal}`,
+    ...breakdown,
   };
 }
 
@@ -934,20 +1253,36 @@ async function executeSearchFoodItem(args = {}, requestContext = {}) {
   const escaped = escapeRegex(searchKeyword);
   const targetCanteenId = (args.canteenId || requestContext.selectedCanteenId || '').trim();
 
-  const allCanteens = await Canteen.find({}).lean();
+  let allCanteens = [];
+  let allMatchingItems = [];
+  try {
+    [allCanteens, allMatchingItems] = await Promise.all([
+      Canteen.find({}).lean(),
+      Item.find({ name: new RegExp(escaped, 'i') }).lean(),
+    ]);
+  } catch (err) {
+    console.error(`[AiToolsService] search_food_item DB error for query="${searchKeyword}": ${err.message}`);
+    return {
+      success: false,
+      dbError: true,
+      serviceUnavailable: true,
+      error: 'Menu search is temporarily unavailable right now. Please try again shortly.',
+    };
+  }
   const canteenMap = new Map((allCanteens || []).map(c => [c.id, c]));
 
-  let targetItems = [];
-  if (targetCanteenId) {
-    targetItems = await Item.find({
-      canteenId: targetCanteenId,
-      name: new RegExp(escaped, 'i'),
-    }).lean();
+  // Prioritize items in the student's selected canteen first
+  if (targetCanteenId && allMatchingItems.length > 1) {
+    allMatchingItems.sort((a, b) => {
+      const aMatch = a.canteenId === targetCanteenId ? 0 : 1;
+      const bMatch = b.canteenId === targetCanteenId ? 0 : 1;
+      return aMatch - bMatch;
+    });
   }
 
-  const allMatchingItems = await Item.find({
-    name: new RegExp(escaped, 'i'),
-  }).lean();
+  const foundInSelectedCanteen = targetCanteenId
+    ? allMatchingItems.some(item => item.canteenId === targetCanteenId)
+    : allMatchingItems.length > 0;
 
   if (allMatchingItems.length > 0) {
     const formatted = allMatchingItems.map(item => {
@@ -955,11 +1290,14 @@ async function executeSearchFoodItem(args = {}, requestContext = {}) {
       const isAvailable = item.available !== false;
       return {
         id: item.id,
+        itemId: item.id,
         name: item.name,
         price: item.price,
         priceFormatted: `₹${item.price}`,
         canteenId: item.canteenId,
         canteenName: c ? c.name : item.canteenId,
+        canteenIsOpen: c ? c.isOpen !== false : true,
+        imageUrl: item.imageUrl || '',
         available: isAvailable,
         isAvailable,
         rating: item.rating || 4.5,
@@ -986,6 +1324,8 @@ async function executeSearchFoodItem(args = {}, requestContext = {}) {
     return {
       success: true,
       found: true,
+      foundInSelectedCanteen,
+      selectedCanteenId: targetCanteenId || null,
       dishSearched: searchKeyword,
       count: formatted.length,
       isAvailable: hasAvailable,
@@ -1009,12 +1349,17 @@ async function executeSearchFoodItem(args = {}, requestContext = {}) {
 
   const alternatives = alternativeItems.map(item => ({
     id: item.id,
+    itemId: item.id,
     name: item.name,
     price: item.price,
     priceFormatted: `₹${item.price}`,
     canteenId: item.canteenId,
     canteenName: canteenMap.get(item.canteenId)?.name || item.canteenId,
+    imageUrl: item.imageUrl || '',
     rating: item.rating || 4.5,
+    available: item.available !== false,
+    prepTime: item.preparationTime || `${item.prepMinutes || 7} min`,
+    category: item.category || 'QUICK_ORDER',
   }));
 
   const altList = alternatives.map(a => `${a.name} (${a.priceFormatted} at ${a.canteenName})`).join(', ');
@@ -1106,16 +1451,55 @@ async function executeGetRecentOrders(args = {}, authenticatedStudent = {}) {
   }
 
   const limit = Math.min(Math.max(parseInt(args.limit, 10) || 5, 1), 10);
-  const orders = await Order.find({
-    studentId: { $in: identities },
-  }).sort({ createdAt: -1, orderPlacedAt: -1 }).limit(limit).lean();
+  const dateFilter = String(args.dateFilter || 'all').toLowerCase().trim();
+  const query = { ...buildOrderOwnershipFilter(identities) };
+
+  if (dateFilter === 'today' || dateFilter === 'yesterday') {
+    const now = new Date();
+    const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+    const istNow = new Date(now.getTime() + IST_OFFSET_MS);
+    const istTodayStart = new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate()));
+    const todayStartUtc = new Date(istTodayStart.getTime() - IST_OFFSET_MS);
+    const todayEndUtc = new Date(todayStartUtc.getTime() + 24 * 60 * 60 * 1000 - 1);
+
+    if (dateFilter === 'today') {
+      query.$or = [
+        { orderPlacedAt: { $gte: todayStartUtc, $lte: todayEndUtc } },
+        { orderPlacedAt: null, createdAt: { $gte: todayStartUtc, $lte: todayEndUtc } },
+      ];
+    } else {
+      const yesterdayStartUtc = new Date(todayStartUtc.getTime() - 24 * 60 * 60 * 1000);
+      const yesterdayEndUtc = new Date(todayStartUtc.getTime() - 1);
+      query.$or = [
+        { orderPlacedAt: { $gte: yesterdayStartUtc, $lte: yesterdayEndUtc } },
+        { orderPlacedAt: null, createdAt: { $gte: yesterdayStartUtc, $lte: yesterdayEndUtc } },
+      ];
+    }
+  }
+
+  const mongoose = require('mongoose');
+  const shouldCount = mongoose.connection.readyState === 1 || !Order.countDocuments.toString().includes('model.countDocuments');
+  const [countedOrders, orders, allCanteens] = await Promise.all([
+    shouldCount ? Order.countDocuments({ studentId: { $in: identities } }).catch(() => null) : Promise.resolve(null),
+    Order.find(query).sort({ createdAt: -1, orderPlacedAt: -1 }).limit(limit).lean(),
+    Canteen.find({}).lean().catch(() => []),
+  ]);
+  const totalOrdersCount = typeof countedOrders === 'number' ? countedOrders : (orders ? orders.length : 0);
+
+  const canteenMap = new Map((allCanteens || []).map(c => [c.id, c.name]));
 
   if (!orders || orders.length === 0) {
+    const msg = dateFilter === 'yesterday'
+      ? "You didn't place any orders yesterday."
+      : dateFilter === 'today'
+        ? "You haven't placed any orders today yet."
+        : "You haven't placed any orders yet. Explore the menu to place your first order!";
     return {
       success: true,
       count: 0,
+      totalOrdersCount,
       orders: [],
-      message: "You haven't placed any orders yet. Explore the menu to place your first order!",
+      message: msg,
     };
   }
 
@@ -1124,34 +1508,171 @@ async function executeGetRecentOrders(args = {}, authenticatedStudent = {}) {
     const dateFormatted = o.orderPlacedAtLocal || o.orderTime || (o.createdAt ? new Date(o.createdAt).toLocaleDateString('en-IN') : 'Recent');
     return {
       orderId: o.orderId,
-      canteenName: o.pickupCanteenName || o.canteenName || o.canteenId,
+      canteenName: o.pickupCanteenName || o.canteenName || canteenMap.get(o.canteenId) || o.canteenId,
       status: o.status,
+      paymentStatus: o.paymentStatus || 'PAID',
       items: itemsSummary,
       totalAmount: o.totalAmount,
       totalFormatted: `₹${o.totalAmount}`,
+      estimatedReadyTime: o.estimatedReadyTime || (o.estimatedPrepMinutes ? `${o.estimatedPrepMinutes} mins` : ''),
       orderDate: dateFormatted,
     };
   });
 
   const listText = mapped.map((o, idx) =>
-    `${idx + 1}. Order #${o.orderId} at ${o.canteenName}: ${o.items} — ${o.totalFormatted} (${o.status})`
+    `${idx + 1}. Order #${o.orderId} at ${o.canteenName}: ${o.items} — ${o.totalFormatted} (${o.status}, ${o.paymentStatus})`
   ).join('\n');
 
   return {
     success: true,
     count: mapped.length,
+    totalOrdersCount,
     orders: mapped,
-    message: `Here are your recent orders:\n\n${listText}`,
+    message: `Here are your ${dateFilter !== 'all' ? `${dateFilter}'s ` : 'recent '}orders (Total placed: ${totalOrdersCount}):\n\n${listText}`,
   };
 }
 
 /**
+ * Tool: get_food_item_details
+ */
+async function executeGetFoodItemDetails(args = {}) {
+  const query = String(args.itemId || '').trim();
+  if (!query) {
+    return { success: false, error: 'itemId or dish name is required.' };
+  }
+  const escaped = escapeRegex(query);
+  const item = await Item.findOne({
+    $or: [
+      { id: query },
+      { name: new RegExp('^' + escaped + '$', 'i') },
+      { name: new RegExp(escaped, 'i') },
+    ],
+  }).lean();
+
+  if (!item) {
+    return {
+      success: false,
+      found: false,
+      error: `"${query}" was not found on any campus canteen menu.`,
+    };
+  }
+
+  const canteen = await Canteen.findOne({ id: item.canteenId }).lean().catch(() => null);
+  return {
+    success: true,
+    found: true,
+    id: item.id,
+    name: item.name,
+    description: item.description || '',
+    ingredients: item.ingredients || [],
+    price: item.price,
+    priceFormatted: `₹${item.price}`,
+    category: item.category,
+    canteenId: item.canteenId,
+    canteenName: canteen ? canteen.name : item.canteenId,
+    available: item.available !== false,
+    prepTime: item.preparationTime || `${item.prepMinutes || 7} mins`,
+    rating: item.rating || 4.5,
+    isVeg: item.isVeg !== false,
+    customizationOptions: item.customizationOptions || [],
+    addons: item.addons || [],
+  };
+}
+
+/**
+ * Tool: get_user_preferences
+ */
+async function executeGetUserPreferences(authenticatedStudent = {}) {
+  const mem = await aiMemoryService.getStudentMemory(authenticatedStudent);
+  if (!mem) {
+    return {
+      success: false,
+      authenticated: false,
+      error: 'Please log in to view your saved preferences.',
+    };
+  }
+  const identities = await resolveStudentIdentities(authenticatedStudent);
+  const allCanteens = await Canteen.find({}).lean().catch(() => []);
+  const orderingContext = await aiMemoryService.computeOrderingContext(identities, allCanteens);
+
+  return {
+    success: true,
+    authenticated: true,
+    preferences: mem.preferences,
+    orderingContext,
+    discussedItems: mem.interactionHistory?.discussedItems || [],
+  };
+}
+
+/**
+ * Tool: save_user_preference
+ */
+async function executeSaveUserPreference(args = {}, authenticatedStudent = {}) {
+  if (!authenticatedStudent?.isAuthenticated) {
+    return {
+      success: false,
+      authenticated: false,
+      error: 'Please log in so I can save your food preferences.',
+    };
+  }
+  const updates = {};
+  if (args.dietary) updates.dietary = args.dietary;
+  if (args.spiceLevel) updates.spiceLevel = args.spiceLevel;
+  if (args.note) updates.addNote = args.note;
+  if (args.dislikedItem) {
+    const existing = await aiMemoryService.getStudentMemory(authenticatedStudent);
+    const currentDislikes = existing?.preferences?.dislikedItems || [];
+    updates.dislikedItems = [...new Set([...currentDislikes, String(args.dislikedItem).trim()])];
+    if (!updates.addNote) updates.addNote = `Avoids ${String(args.dislikedItem).trim()}`;
+  }
+
+  const updated = await aiMemoryService.updateUserPreferences(authenticatedStudent, updates);
+  if (!updated) {
+    return { success: false, error: 'Could not save preference right now.' };
+  }
+  return {
+    success: true,
+    preferences: updated.preferences,
+    message: 'Preference saved for your future recommendations.',
+  };
+}
+
+async function findOrSeedStudentCart(authenticatedStudent, requestContext = {}) {
+  const identities = await resolveStudentIdentities(authenticatedStudent);
+  const canonicalId = authenticatedStudent.studentId;
+  let cart = await Cart.findOne({ studentId: { $in: identities.length > 0 ? identities : [canonicalId] } });
+  if (!cart) {
+    cart = new Cart({
+      studentId: canonicalId,
+      canteenId: requestContext.cartCanteenId || requestContext.selectedCanteenId || '',
+      items: [],
+      subtotal: 0,
+      totalAmount: 0,
+    });
+  }
+  if (cart.items.length === 0 && Array.isArray(requestContext.cartItems) && requestContext.cartItems.length > 0) {
+    for (const ci of requestContext.cartItems) {
+      const id = ci.itemId || ci.id;
+      if (!id) continue;
+      cart.items.push({
+        itemId: id,
+        name: ci.name || 'Item',
+        price: Number(ci.price) || 0,
+        quantity: Math.max(1, parseInt(ci.quantity, 10) || 1),
+      });
+    }
+    if (requestContext.cartCanteenId) cart.canteenId = requestContext.cartCanteenId;
+  }
+  return cart;
+}
+
+/**
  * Tool: manage_cart
- * Adds, removes, or clears items in the student's cart with authoritative DB pricing.
+ * Adds, updates, removes, or clears items in the student's cart with authoritative DB pricing.
  */
 async function executeManageCart(args = {}, authenticatedStudent = {}, requestContext = {}) {
   const studentId = authenticatedStudent?.studentId;
-  if (!studentId || studentId === 'guest_student') {
+  if (!authenticatedStudent?.isAuthenticated || !studentId || studentId === 'guest_student') {
     return {
       success: false,
       authenticated: false,
@@ -1162,11 +1683,14 @@ async function executeManageCart(args = {}, authenticatedStudent = {}, requestCo
   const action = String(args.action || '').toLowerCase().trim();
 
   if (action === 'clear') {
-    let cart = await Cart.findOne({ studentId });
+    const identities = await resolveStudentIdentities(authenticatedStudent);
+    const cart = await Cart.findOne({ studentId: { $in: identities.length > 0 ? identities : [studentId] } });
     if (cart) {
       cart.items = [];
+      cart.canteenId = '';
       cart.subtotal = 0;
       cart.totalAmount = 0;
+      cart.updatedAt = new Date();
       await cart.save();
     }
     return {
@@ -1174,6 +1698,7 @@ async function executeManageCart(args = {}, authenticatedStudent = {}, requestCo
       action: 'clear',
       isEmpty: true,
       itemCount: 0,
+      items: [],
       subtotal: 0,
       totalAmount: 0,
       totalFormatted: '₹0',
@@ -1185,15 +1710,21 @@ async function executeManageCart(args = {}, authenticatedStudent = {}, requestCo
   if (!dishQuery) {
     return {
       success: false,
-      error: 'dishNameOrId is required to add or remove items.',
+      error: 'dishNameOrId is required to add, update, or remove items.',
     };
   }
 
-  const quantity = Math.max(parseInt(args.quantity, 10) || 1, 1);
+  const rawQty = parseInt(args.quantity, 10);
+  const quantity = Number.isNaN(rawQty) ? 1 : Math.max(rawQty, 0);
 
-  if (action === 'add') {
+  if (action === 'add' || action === 'update') {
+    const qtyToUse = action === 'add' ? Math.max(quantity, 1) : quantity;
+    if (action === 'update' && qtyToUse === 0) {
+      return await executeManageCart({ action: 'remove', dishNameOrId: dishQuery, quantity: 9999 }, authenticatedStudent, requestContext);
+    }
+
     const escaped = escapeRegex(dishQuery);
-    const targetCanteenId = requestContext.selectedCanteenId;
+    const targetCanteenId = (args.canteenId || requestContext.selectedCanteenId || '').trim();
 
     let item = null;
     if (targetCanteenId) {
@@ -1222,18 +1753,23 @@ async function executeManageCart(args = {}, authenticatedStudent = {}, requestCo
       };
     }
 
-    const verifiedPrice = item.price;
-
-    let cart = await Cart.findOne({ studentId });
-    if (!cart) {
-      cart = new Cart({
-        studentId,
-        canteenId: item.canteenId,
-        items: [],
-        subtotal: 0,
-        totalAmount: 0,
-      });
+    if (typeof item.stock === 'number' && item.stock > 0 && item.stock < qtyToUse) {
+      return {
+        success: false,
+        error: `Only ${item.stock} portion(s) of "${item.name}" are currently in stock.`,
+      };
     }
+
+    const canteen = await Canteen.findOne({ id: item.canteenId }).lean();
+    if (canteen && canteen.isOpen === false) {
+      return {
+        success: false,
+        error: `${canteen.name} is currently closed (${canteen.closeReason || 'not accepting orders right now'}).`,
+      };
+    }
+
+    const verifiedPrice = item.price;
+    const cart = await findOrSeedStudentCart(authenticatedStudent, requestContext);
 
     if (cart.items.length > 0 && cart.canteenId && cart.canteenId !== item.canteenId) {
       cart.items = [];
@@ -1244,14 +1780,14 @@ async function executeManageCart(args = {}, authenticatedStudent = {}, requestCo
 
     const existingIndex = cart.items.findIndex(i => i.itemId === item.id);
     if (existingIndex >= 0) {
-      cart.items[existingIndex].quantity += quantity;
+      cart.items[existingIndex].quantity = action === 'update' ? qtyToUse : (cart.items[existingIndex].quantity + qtyToUse);
       cart.items[existingIndex].price = verifiedPrice;
     } else {
       cart.items.push({
         itemId: item.id,
         name: item.name,
         price: verifiedPrice,
-        quantity,
+        quantity: qtyToUse,
       });
     }
 
@@ -1260,23 +1796,23 @@ async function executeManageCart(args = {}, authenticatedStudent = {}, requestCo
     cart.updatedAt = new Date();
     await cart.save();
 
+    const breakdown = await computeCartBreakdown(cart.items, cart.canteenId, 'TAKEAWAY');
+
     return {
       success: true,
-      action: 'add',
+      action,
       itemAdded: item.name,
-      quantity,
+      quantity: qtyToUse,
       price: verifiedPrice,
-      canteenId: cart.canteenId,
-      itemCount: cart.items.length,
-      subtotal: cart.subtotal,
-      totalAmount: cart.totalAmount,
-      totalFormatted: `₹${cart.totalAmount}`,
-      message: `Added ${quantity}x ${item.name} (₹${verifiedPrice} each) to your cart. Cart total is now ₹${cart.totalAmount}.`,
+      ...breakdown,
+      message: action === 'update'
+        ? `Updated ${item.name} quantity to ${qtyToUse}. Items subtotal is ₹${breakdown.itemsSubtotal} (Estimated total with packaging & GST: ₹${breakdown.totalAmount}).`
+        : `Added ${qtyToUse}x ${item.name} (₹${verifiedPrice} each) from ${breakdown.canteenName} to your cart. Items subtotal: ₹${breakdown.itemsSubtotal}.`,
     };
   }
 
   if (action === 'remove') {
-    let cart = await Cart.findOne({ studentId });
+    const cart = await findOrSeedStudentCart(authenticatedStudent, requestContext);
     if (!cart || cart.items.length === 0) {
       return {
         success: false,
@@ -1297,10 +1833,15 @@ async function executeManageCart(args = {}, authenticatedStudent = {}, requestCo
     }
 
     const removedItemName = cart.items[existingIndex].name;
-    if (cart.items[existingIndex].quantity <= quantity) {
+    const removeQty = Math.max(quantity, 1);
+    if (rawQty === 0 || Number.isNaN(rawQty) || cart.items[existingIndex].quantity <= removeQty) {
       cart.items.splice(existingIndex, 1);
     } else {
-      cart.items[existingIndex].quantity -= quantity;
+      cart.items[existingIndex].quantity -= removeQty;
+    }
+
+    if (cart.items.length === 0) {
+      cart.canteenId = '';
     }
 
     cart.subtotal = cart.items.reduce((sum, it) => sum + (it.price * it.quantity), 0);
@@ -1308,21 +1849,409 @@ async function executeManageCart(args = {}, authenticatedStudent = {}, requestCo
     cart.updatedAt = new Date();
     await cart.save();
 
+    const breakdown = await computeCartBreakdown(cart.items, cart.canteenId, 'TAKEAWAY');
+
     return {
       success: true,
       action: 'remove',
       itemRemoved: removedItemName,
-      itemCount: cart.items.length,
-      subtotal: cart.subtotal,
-      totalAmount: cart.totalAmount,
-      totalFormatted: `₹${cart.totalAmount}`,
-      message: `Removed ${removedItemName} from your cart. Cart total is now ₹${cart.totalAmount}.`,
+      ...breakdown,
+      message: breakdown.isEmpty
+        ? `Removed ${removedItemName}. Your cart is now empty.`
+        : `Removed ${removedItemName} from your cart. Items subtotal is now ₹${breakdown.itemsSubtotal}.`,
     };
   }
 
   return {
     success: false,
-    error: `Unknown cart action: "${action}". Supported actions are "add", "remove", and "clear".`,
+    error: `Unknown cart action: "${action}". Supported actions are "add", "update", "remove", and "clear".`,
+  };
+}
+
+/**
+ * Tool: get_user_profile
+ */
+async function executeGetUserProfile(authenticatedStudent = {}) {
+  if (!authenticatedStudent?.isAuthenticated || !authenticatedStudent?.studentId || authenticatedStudent.studentId === 'guest_student') {
+    return { success: false, authenticated: false, error: 'Please log in to view your profile.' };
+  }
+  const identities = await resolveStudentIdentities(authenticatedStudent);
+  const user = await User.findOne({
+    $or: [
+      { uid: { $in: identities } },
+      { registrationNumber: { $in: identities } },
+      { email: { $in: identities } },
+    ],
+  }).select('-password').lean();
+
+  return {
+    success: true,
+    authenticated: true,
+    name: user?.name || authenticatedStudent.studentName || 'Student',
+    email: user?.email || authenticatedStudent.studentEmail || '',
+    registrationNumber: user?.registrationNumber || authenticatedStudent.registrationNumber || '',
+    department: user?.department || '',
+    course: user?.course || '',
+    phone: user?.phone || '',
+  };
+}
+
+/**
+ * Tool: get_available_canteens
+ */
+async function executeGetAvailableCanteens() {
+  const canteens = await Canteen.find({}).lean();
+  return {
+    success: true,
+    count: canteens.length,
+    canteens: canteens.map(c => ({
+      canteenId: c.id,
+      name: c.name,
+      block: c.block || '',
+      location: c.location || '',
+      floorInfo: c.floorInfo || '',
+      isOpen: c.isOpen !== false,
+      closeReason: c.closeReason || '',
+      timings: c.timings || '7:00 AM – 10:00 PM',
+      specialty: c.specialty || '',
+      avgWaitMinutes: c.avgWaitMinutes || 5,
+      packagingCharge: typeof c.packagingCharge === 'number' ? c.packagingCharge : 10,
+      taxRate: typeof c.taxRate === 'number' ? c.taxRate : 0.05,
+    })),
+  };
+}
+
+/**
+ * Tool: get_popular_items
+ * Aggregates real Order records from MongoDB for the requested period and optional canteen.
+ */
+async function executeGetPopularItems(args = {}, requestContext = {}) {
+  const canteenId = (args.canteenId || '').trim();
+  const period = String(args.period || 'today').toLowerCase().trim();
+  const limit = Math.min(Math.max(parseInt(args.limit, 10) || 6, 1), 15);
+
+  const now = new Date();
+  const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+  const istNow = new Date(now.getTime() + IST_OFFSET_MS);
+  const istTodayStart = new Date(Date
+    .UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate()));
+  const todayStartUtc = new Date(istTodayStart.getTime() - IST_OFFSET_MS);
+
+  const matchStage = {
+    status: { $nin: ['CANCELLED', 'REJECTED', 'cancelled', 'rejected', 'Cancelled', 'Rejected'] },
+  };
+  if (canteenId) {
+    matchStage.canteenId = canteenId;
+  }
+  if (period === 'today') {
+    matchStage.createdAt = { $gte: todayStartUtc };
+  } else if (period === 'week') {
+    matchStage.createdAt = { $gte: new Date(todayStartUtc.getTime() - 6 * 24 * 60 * 60 * 1000) };
+  }
+
+  let aggResults = await Order.aggregate([
+    { $match: matchStage },
+    { $unwind: '$items' },
+    {
+      $group: {
+        _id: { itemId: '$items.itemId', name: '$items.name', canteenId: '$canteenId' },
+        totalOrderedQty: { $sum: { $ifNull: ['$items.quantity', 1] } },
+        orderFrequency: { $sum: 1 },
+      },
+    },
+    { $sort: { totalOrderedQty: -1, orderFrequency: -1 } },
+    { $limit: limit * 2 },
+  ]);
+
+  let usedPeriod = period;
+  let insufficientTodayData = false;
+
+  if (aggResults.length === 0 && period === 'today') {
+    insufficientTodayData = true;
+    // Check overall recent orders so we can be transparent if today has no orders yet
+    const fallbackMatch = {
+      status: { $nin: ['CANCELLED', 'REJECTED', 'cancelled', 'rejected', 'Cancelled', 'Rejected'] },
+    };
+    if (canteenId) fallbackMatch.canteenId = canteenId;
+    aggResults = await Order.aggregate([
+      { $match: fallbackMatch },
+      { $unwind: '$items' },
+      {
+        $group: {
+          _id: { itemId: '$items.itemId', name: '$items.name', canteenId: '$canteenId' },
+          totalOrderedQty: { $sum: { $ifNull: ['$items.quantity', 1] } },
+          orderFrequency: { $sum: 1 },
+        },
+      },
+      { $sort: { totalOrderedQty: -1, orderFrequency: -1 } },
+      { $limit: limit * 2 },
+    ]);
+    if (aggResults.length > 0) {
+      usedPeriod = 'all_time_fallback';
+    }
+  }
+
+  if (aggResults.length === 0) {
+    return {
+      success: true,
+      hasEnoughData: false,
+      periodRequested: period,
+      canteenId: canteenId || 'all',
+      items: [],
+      message: canteenId
+        ? `There is not enough order history for ${canteenId} yet to determine popular items.`
+        : 'There is not enough order history yet to determine popular items.',
+    };
+  }
+
+  const [allItems, allCanteens] = await Promise.all([
+    Item.find({ available: { $ne: false } }).lean(),
+    Canteen.find({}).lean(),
+  ]);
+  const itemById = new Map(allItems.map(i => [i.id, i]));
+  const itemByName = new Map(allItems.map(i => [(i.name || '').toLowerCase().trim(), i]));
+  const canteenMap = new Map(allCanteens.map(c => [c.id, c]));
+
+  const popularItems = [];
+  const seenIds = new Set();
+  for (const row of aggResults) {
+    const liveItem = (row._id.itemId && itemById.get(row._id.itemId)) ||
+                     (row._id.name && itemByName.get(String(row._id.name).toLowerCase().trim()));
+    if (!liveItem || seenIds.has(liveItem.id)) continue;
+    seenIds.add(liveItem.id);
+    const c = canteenMap.get(liveItem.canteenId);
+    popularItems.push({
+      id: liveItem.id,
+      itemId: liveItem.id,
+      name: liveItem.name,
+      price: liveItem.price,
+      priceFormatted: `₹${liveItem.price}`,
+      canteenId: liveItem.canteenId,
+      canteenName: c ? c.name : liveItem.canteenId,
+      imageUrl: liveItem.imageUrl || '',
+      prepTime: liveItem.preparationTime || `${liveItem.prepMinutes || 7} min`,
+      rating: liveItem.rating || 4.5,
+      available: true,
+      category: liveItem.category || 'QUICK_ORDER',
+      totalOrderedQty: row.totalOrderedQty,
+      orderFrequency: row.orderFrequency,
+    });
+    if (popularItems.length >= limit) break;
+  }
+
+  return {
+    success: true,
+    hasEnoughData: popularItems.length > 0,
+    insufficientTodayData,
+    periodRequested: period,
+    periodUsed: usedPeriod,
+    canteenId: canteenId || 'all',
+    count: popularItems.length,
+    items: popularItems,
+    message: insufficientTodayData
+      ? `Not enough orders have been placed today yet to rank today's trending items, but based on overall QuickBite order history, these available dishes are the most frequently ordered.`
+      : `Found ${popularItems.length} popular available item(s) based on real QuickBite order data.`,
+  };
+}
+
+/**
+ * Tool: get_personalized_recommendations
+ * Combines live availability, budget, dietary/spice memory, order history, and time of day.
+ */
+async function executeGetPersonalizedRecommendations(args = {}, authenticatedStudent = {}, requestContext = {}) {
+  const canteenId = (args.canteenId || '').trim();
+  const maxPrice = args.maxPrice ? Number(args.maxPrice) : null;
+  const excludePrevious = Boolean(args.excludePrevious);
+  const mood = String(args.mood || '').toLowerCase().trim();
+
+  const [allCanteens, mem, identities] = await Promise.all([
+    Canteen.find({}).lean(),
+    authenticatedStudent?.isAuthenticated ? aiMemoryService.getStudentMemory(authenticatedStudent) : Promise.resolve(null),
+    authenticatedStudent?.isAuthenticated ? resolveStudentIdentities(authenticatedStudent) : Promise.resolve([]),
+  ]);
+  const canteenMap = new Map(allCanteens.map(c => [c.id, c]));
+
+  const itemFilter = { available: { $ne: false } };
+  if (canteenId) itemFilter.canteenId = canteenId;
+  if (maxPrice && !Number.isNaN(maxPrice) && maxPrice > 0) {
+    itemFilter.price = { $lte: maxPrice };
+  }
+
+  let candidates = await Item.find(itemFilter).lean();
+  if (candidates.length === 0) {
+    return {
+      success: true,
+      count: 0,
+      items: [],
+      message: maxPrice
+        ? `No available menu items were found under ₹${maxPrice}${canteenId ? ` at ${canteenMap.get(canteenId)?.name || canteenId}` : ''}.`
+        : 'No matching available items found right now.',
+    };
+  }
+
+  const prefs = mem?.preferences || {};
+  const effectiveDietary = (args.dietary || prefs.dietary || 'unknown').toLowerCase();
+  if (effectiveDietary === 'veg') {
+    const vegOnly = candidates.filter(i => i.isVeg !== false && !/(chicken|egg|mutton|fish|prawn)/i.test(i.name));
+    if (vegOnly.length > 0) candidates = vegOnly;
+  }
+  if (prefs.spiceLevel === 'no-spicy') {
+    const nonSpicy = candidates.filter(i => !/(spicy|chilli|chili|schezwan|vindaloo)/i.test(`${i.name} ${i.description || ''}`));
+    if (nonSpicy.length > 0) candidates = nonSpicy;
+  }
+  if (Array.isArray(prefs.dislikedItems) && prefs.dislikedItems.length > 0) {
+    const dislikes = prefs.dislikedItems.map(d => d.toLowerCase());
+    candidates = candidates.filter(i => !dislikes.some(d => (i.name || '').toLowerCase().includes(d)));
+  }
+
+  const pastOrders = identities.length > 0
+    ? await Order.find(buildOrderOwnershipFilter(identities)).sort({ createdAt: -1 }).limit(20).lean()
+    : [];
+  const pastItemCounts = new Map();
+  for (const ord of pastOrders) {
+    for (const it of ord.items || []) {
+      const key = (it.name || '').toLowerCase().trim();
+      if (key) pastItemCounts.set(key, (pastItemCounts.get(key) || 0) + (it.quantity || 1));
+    }
+  }
+
+  const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+  const hour = istNow.getUTCHours();
+
+  const scored = candidates.map(item => {
+    let score = (item.rating || 4.0) * 2;
+    const nameLower = (item.name || '').toLowerCase();
+    const textLower = `${nameLower} ${item.description || ''} ${item.category || ''}`.toLowerCase();
+    const pastCount = pastItemCounts.get(nameLower) || 0;
+
+    if (excludePrevious) {
+      if (pastCount > 0) score -= 10;
+    } else if (pastCount > 0) {
+      score += Math.min(pastCount * 1.5, 6);
+    }
+
+    if (prefs.preferredCanteenId && item.canteenId === prefs.preferredCanteenId) {
+      score += 2;
+    }
+    if (Array.isArray(prefs.explicitNotes)) {
+      for (const note of prefs.explicitNotes) {
+        const words = String(note).toLowerCase().split(/\s+/).filter(w => w.length > 3);
+        if (words.some(w => nameLower.includes(w))) score += 4;
+      }
+    }
+
+    if (mood) {
+      if (mood.includes('breakfast') && /(dosa|idli|vada|poha|paratha|tea|coffee|sandwich|omelette)/i.test(textLower)) score += 5;
+      if (mood.includes('snack') && /(maggi|samosa|roll|fries|puff|sandwich|burger|momos)/i.test(textLower)) score += 5;
+      if (mood.includes('sweet') && /(shake|ice cream|jamun|halwa|pastry|chocolate|lassi|cake)/i.test(textLower)) score += 5;
+      if (mood.includes('spicy') && /(spicy|masala|chilli|schezwan|chole|biryani)/i.test(textLower)) score += 5;
+      if (mood.includes('healthy') && /(salad|juice|fruit|thali|soup|paneer|idli)/i.test(textLower)) score += 5;
+      if (mood.includes('quick') && (item.prepMinutes || 7) <= 7) score += 4;
+    } else {
+      if (hour >= 6 && hour < 11 && /(dosa|idli|poha|tea|coffee|paratha|sandwich)/i.test(textLower)) score += 2.5;
+      if (hour >= 11 && hour < 15 && /(thali|meal|rice|biryani|chole|paneer|roti)/i.test(textLower)) score += 2.5;
+      if (hour >= 15 && hour < 19 && /(maggi|coffee|tea|samosa|fries|sandwich|shake)/i.test(textLower)) score += 2.5;
+    }
+
+    const c = canteenMap.get(item.canteenId);
+    if (c && c.isOpen === false) score -= 20;
+
+    return { item, score, pastCount };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+
+  const recommended = scored.slice(0, 6).map(({ item, pastCount }) => {
+    const c = canteenMap.get(item.canteenId);
+    return {
+      id: item.id,
+      itemId: item.id,
+      name: item.name,
+      price: item.price,
+      priceFormatted: `₹${item.price}`,
+      canteenId: item.canteenId,
+      canteenName: c ? c.name : item.canteenId,
+      imageUrl: item.imageUrl || '',
+      prepTime: item.preparationTime || `${item.prepMinutes || 7} min`,
+      rating: item.rating || 4.5,
+      available: true,
+      category: item.category || 'QUICK_ORDER',
+      previouslyOrderedCount: pastCount,
+    };
+  });
+
+  return {
+    success: true,
+    count: recommended.length,
+    filtersApplied: {
+      canteenId: canteenId || 'all',
+      maxPrice: maxPrice || null,
+      dietary: effectiveDietary,
+      excludePrevious,
+      mood: mood || null,
+    },
+    items: recommended,
+  };
+}
+
+/**
+ * Tool: initiate_checkout
+ * Validates cart items, availability, canteen status, and returns trusted order summary (does NOT place order).
+ */
+async function executeInitiateCheckout(args = {}, authenticatedStudent = {}, requestContext = {}) {
+  if (!authenticatedStudent?.isAuthenticated || !authenticatedStudent?.studentId || authenticatedStudent.studentId === 'guest_student') {
+    return {
+      success: false,
+      authenticated: false,
+      error: 'Please log in to your student account before checking out.',
+    };
+  }
+
+  const cart = await findOrSeedStudentCart(authenticatedStudent, requestContext);
+  if (!cart || cart.items.length === 0) {
+    return {
+      success: false,
+      isEmpty: true,
+      error: 'Your cart is currently empty. Add items before checking out.',
+    };
+  }
+
+  const fulfillmentType = String(args.fulfillmentType || 'TAKEAWAY').toUpperCase() === 'DINE_IN' ? 'DINE_IN' : 'TAKEAWAY';
+  const breakdown = await computeCartBreakdown(cart.items, cart.canteenId || requestContext.selectedCanteenId, fulfillmentType);
+
+  if (!breakdown.isCanteenOpen) {
+    return {
+      success: false,
+      canteenClosed: true,
+      error: `${breakdown.canteenName} is currently closed and not accepting orders.`,
+    };
+  }
+
+  if (breakdown.unavailableItems.length > 0) {
+    return {
+      success: false,
+      unavailableItems: breakdown.unavailableItems,
+      error: `Some items in your cart are currently unavailable: ${breakdown.unavailableItems.join(', ')}. Please remove them before checking out.`,
+    };
+  }
+
+  return {
+    success: true,
+    readyForConfirmation: true,
+    pickupTime: args.pickupTime || 'ASAP',
+    checkoutSummary: {
+      canteenId: breakdown.canteenId,
+      canteenName: breakdown.canteenName,
+      fulfillmentType: breakdown.fulfillmentType,
+      pickupTime: args.pickupTime || 'ASAP',
+      items: breakdown.items,
+      itemsSubtotal: breakdown.itemsSubtotal,
+      packagingCharge: breakdown.packagingCharge,
+      taxAmount: breakdown.taxAmount,
+      totalAmount: breakdown.totalAmount,
+      totalFormatted: breakdown.totalFormatted,
+    },
+    message: `Order summary is ready for ${breakdown.canteenName} (${breakdown.fulfillmentType === 'DINE_IN' ? 'Dine-In' : 'Takeaway'}). Total payable: ₹${breakdown.totalAmount}. Please confirm to proceed to payment.`,
   };
 }
 
@@ -1335,6 +2264,9 @@ async function executeTool({ toolName, args = {}, authenticatedStudent = {}, req
   const sanitizedName = String(toolName || '').trim();
 
   switch (sanitizedName) {
+    case 'get_user_profile':
+      return await executeGetUserProfile(authenticatedStudent);
+
     case 'get_order_status_summary':
       return await executeGetOrderStatusSummary(args, authenticatedStudent);
 
@@ -1344,11 +2276,20 @@ async function executeTool({ toolName, args = {}, authenticatedStudent = {}, req
     case 'get_order_tracking':
       return await executeGetOrderTracking(args, authenticatedStudent);
 
+    case 'get_available_canteens':
+      return await executeGetAvailableCanteens();
+
     case 'get_menu_items':
       return await executeGetMenuItems(args, requestContext);
 
     case 'get_canteen_details':
       return await executeGetCanteenDetails(args, requestContext);
+
+    case 'get_popular_items':
+      return await executeGetPopularItems(args, requestContext);
+
+    case 'get_personalized_recommendations':
+      return await executeGetPersonalizedRecommendations(args, authenticatedStudent, requestContext);
 
     case 'get_cart_details':
       return await executeGetCartDetails(args, authenticatedStudent, requestContext);
@@ -1365,8 +2306,20 @@ async function executeTool({ toolName, args = {}, authenticatedStudent = {}, req
     case 'get_recent_orders':
       return await executeGetRecentOrders(args, authenticatedStudent);
 
+    case 'get_food_item_details':
+      return await executeGetFoodItemDetails(args);
+
+    case 'get_user_preferences':
+      return await executeGetUserPreferences(authenticatedStudent);
+
+    case 'save_user_preference':
+      return await executeSaveUserPreference(args, authenticatedStudent);
+
     case 'manage_cart':
       return await executeManageCart(args, authenticatedStudent, requestContext);
+
+    case 'initiate_checkout':
+      return await executeInitiateCheckout(args, authenticatedStudent, requestContext);
 
     default:
       console.warn(`[AiToolsService] Unauthorized tool execution attempt: ${sanitizedName}`);
@@ -1381,6 +2334,7 @@ module.exports = {
   TOOL_DECLARATIONS,
   executeTool,
   resolveStudentIdentities,
+  buildOrderOwnershipFilter,
   getStatusExplanation,
   buildOrderTimeline,
   TERMINAL_STATUSES,
@@ -1388,4 +2342,8 @@ module.exports = {
   executeGetFavouriteItems,
   executeGetRecentOrders,
   executeManageCart,
+  executeGetPopularItems,
+  executeGetPersonalizedRecommendations,
+  executeInitiateCheckout,
+  executeGetCartDetails,
 };

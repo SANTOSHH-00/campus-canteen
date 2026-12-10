@@ -117,7 +117,16 @@ const seedDatabase = async () => {
     for (const c of canteensData) {
       await Canteen.findOneAndUpdate(
         { id: c.id },
-        { $set: c },
+        {
+          $set: {
+            ...c,
+            packagingCharge: c.packagingCharge ?? 10,
+            taxRate: c.taxRate ?? 0.05,
+            supportsScheduling: true,
+            supportsPayAtPickup: true,
+            supportsPayOnline: true,
+          },
+        },
         { upsert: true, new: true }
       );
     }

@@ -11,11 +11,11 @@ plugins {
 }
 
 android {
-  namespace = "com.example"
+  namespace = "com.kadalisantosh.quickbite"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.campuscanteen.fxdz"
+    applicationId = "com.kadalisantosh.quickbite"
     minSdk = 26
     targetSdk = 36
     versionCode = 1

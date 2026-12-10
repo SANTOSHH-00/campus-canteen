@@ -70,7 +70,13 @@ router.post('/register', async (req, res) => {
     });
 
     const token = jwt.sign(
-      { uid: newUser.uid, email: newUser.email, role: newUser.role },
+      {
+        uid: newUser.uid,
+        email: newUser.email,
+        role: newUser.role,
+        registrationNumber: newUser.registrationNumber || '',
+        name: newUser.name || '',
+      },
       JWT_SECRET,
       { expiresIn: '30d' }
     );
@@ -120,7 +126,13 @@ router.post('/login', async (req, res) => {
     }
 
     const token = jwt.sign(
-      { uid: user.uid, email: user.email, role: user.role || 'student' },
+      {
+        uid: user.uid,
+        email: user.email,
+        role: user.role || 'student',
+        registrationNumber: user.registrationNumber || '',
+        name: user.name || '',
+      },
       JWT_SECRET,
       { expiresIn: '30d' }
     );
@@ -281,7 +293,7 @@ router.get('/reset-password', async (req, res) => {
 
   const customSchemeUrl = `quickbite://reset-password?token=${encodeURIComponent(rawToken)}&email=${encodeURIComponent(rawEmail)}`;
   const secondarySchemeUrl = `messq://reset-password?token=${encodeURIComponent(rawToken)}&email=${encodeURIComponent(rawEmail)}`;
-  const intentUrl = `intent://reset-password?token=${encodeURIComponent(rawToken)}&email=${encodeURIComponent(rawEmail)}#Intent;scheme=quickbite;package=com.aistudio.campuscanteen.fxdz;end`;
+  const intentUrl = `intent://reset-password?token=${encodeURIComponent(rawToken)}&email=${encodeURIComponent(rawEmail)}#Intent;scheme=quickbite;package=com.kadalisantosh.quickbite;end`;
 
   let isValid = false;
   let validationMessage = '';
@@ -715,6 +727,67 @@ router.get('/reset-password', async (req, res) => {
   `.trim();
 
   res.send(html);
+});
+
+// POST /api/auth/google - Google Sign-In & student session token exchange
+router.post('/google', async (req, res) => {
+  try {
+    const { email, name, uid, registrationNumber } = req.body || {};
+    const trimmedEmail = (email || '').trim().toLowerCase();
+    const trimmedReg = (registrationNumber || '').trim();
+    const trimmedUid = (uid || '').trim();
+
+    if (!trimmedEmail && !trimmedReg && !trimmedUid) {
+      return res.status(400).json({ error: 'Student email, uid, or registrationNumber is required.' });
+    }
+
+    const orConditions = [];
+    if (trimmedEmail) orConditions.push({ email: trimmedEmail });
+    if (trimmedUid) orConditions.push({ uid: trimmedUid });
+    if (trimmedReg) orConditions.push({ registrationNumber: trimmedReg });
+
+    let user = await User.findOne({ $or: orConditions });
+    if (!user) {
+      if (!trimmedEmail) {
+        return res.status(404).json({ error: 'Student account not found.' });
+      }
+      user = await User.create({
+        uid: trimmedUid || `google_${Date.now()}`,
+        name: (name || '').trim() || trimmedEmail.split('@')[0],
+        email: trimmedEmail,
+        role: 'student',
+        registrationNumber: trimmedReg,
+        avatarId: 'scholar',
+      });
+    } else if (name && !user.name) {
+      user.name = name.trim();
+      await user.save();
+    }
+
+    const token = jwt.sign(
+      {
+        uid: user.uid,
+        email: user.email,
+        role: user.role || 'student',
+        registrationNumber: user.registrationNumber || '',
+        name: user.name || '',
+      },
+      JWT_SECRET,
+      { expiresIn: '30d' }
+    );
+
+    const userObj = user.toObject();
+    delete userObj.password;
+
+    return res.json({
+      success: true,
+      token,
+      user: userObj,
+    });
+  } catch (err) {
+    console.error('[Auth] Google/session token exchange error:', err);
+    return res.status(500).json({ error: err.message || 'Authentication failed.' });
+  }
 });
 
 module.exports = router;

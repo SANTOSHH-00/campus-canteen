@@ -359,10 +359,28 @@ function broadcastQueueUpdate(canteenId) {
   broadcastToChannel(`canteen:${canteenId}`, payload);
 }
 
+/**
+ * Broadcast an item/menu update (e.g. image changed/removed, stock/availability updated)
+ * to both owner and student clients subscribed to this canteen.
+ * @param {string} canteenId
+ * @param {string} itemId
+ */
+function broadcastItemUpdate(canteenId, itemId = '') {
+  if (!canteenId) return;
+  const payload = {
+    type: 'ITEM_UPDATED',
+    canteenId,
+    itemId,
+    timestamp: Date.now(),
+  };
+  broadcastToChannel(`canteen:${canteenId}`, payload);
+}
+
 module.exports = {
   initWebSocket,
   broadcastToChannel,
   broadcastOrderStatus,
   broadcastNewOrder,
   broadcastQueueUpdate,
+  broadcastItemUpdate,
 };

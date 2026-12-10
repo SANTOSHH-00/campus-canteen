@@ -8,6 +8,7 @@ const orderItemSchema = new mongoose.Schema(
     quantity: { type: Number, required: true, default: 1 },
     subtotal: { type: Number, default: 0 },
     prepMinutes: { type: Number, default: 7 },
+    imageUrl: { type: String, default: '' },
     selectedOption: { type: String, default: null },
     selectedAddons: { type: [String], default: [] },
   },
@@ -26,6 +27,22 @@ const statusHistorySchema = new mongoose.Schema(
   { _id: false }
 );
 
+const orderReviewSchema = new mongoose.Schema(
+  {
+    reviewId: { type: String, default: '' },
+    studentId: { type: String, default: '' },
+    canteenId: { type: String, default: '' },
+    rating: { type: Number, required: true },
+    comment: { type: String, default: '' },
+    reviewText: { type: String, default: '' },
+    userName: { type: String, default: '' },
+    items: { type: [mongoose.Schema.Types.Mixed], default: [] },
+    createdAt: { type: Date, default: Date.now },
+    updatedAt: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
+
 const orderSchema = new mongoose.Schema(
   {
     orderId: { type: String, required: true, unique: true, index: true },
@@ -35,6 +52,7 @@ const orderSchema = new mongoose.Schema(
     studentCourse: { type: String, default: '' },
     studentRollNumber: { type: String, default: '' },
     canteenId: { type: String, required: true, index: true },
+    review: { type: orderReviewSchema, default: null },
     items: { type: [orderItemSchema], default: [] },
     itemsSubtotal: { type: Number, default: 0 },
     packagingCharge: { type: Number, default: 0 },
